@@ -959,6 +959,8 @@ void ProblemGenerator::CallProblemGenerator(ParameterInput *pin, bool is_restart
     BECollapse(pin, is_restart);
 
   // pre-defined unit tests
+  } else if (pgen_fun_name.compare("ct_corner") == 0) {
+    CTCorner(pin, is_restart);
   } else if (pgen_fun_name.compare("eos_compose") == 0) {
     EOSCompose(pin, is_restart);
   } else if (pgen_fun_name.compare("gauss_legendre") == 0) {

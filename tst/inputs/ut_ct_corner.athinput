@@ -1,0 +1,41 @@
+# Manufactured-data test of the production CT corner kernel; no physical evolution.
+<mesh>
+nghost = 2
+nx1 = 8
+nx2 = 8
+nx3 = 8
+x1min = -1
+x1max = 1
+x2min = -1
+x2max = 1
+x3min = -1
+x3max = 1
+ix1_bc = periodic
+ox1_bc = periodic
+ix2_bc = periodic
+ox2_bc = periodic
+ix3_bc = periodic
+ox3_bc = periodic
+
+<meshblock>
+nx1 = 4
+nx2 = 4
+nx3 = 4
+
+<time>
+evolution = dynamic
+integrator = rk2
+cfl_number = 0.3
+nlim = 0
+tlim = 0
+
+<mhd>
+eos = ideal
+gamma = 1.6666666666666667
+reconstruct = plm
+rsolver = hlle
+
+<problem>
+pgen_name = ct_corner
+# 0: +0, 1: -0, 2/3: +/-1, 4/5: +/-1e-30, 6: spatially mixed signs and zeros.
+flux_mode = 0

@@ -143,6 +143,7 @@ add_executable(
         pgen/tests/binary_gravity.cpp
         pgen/tests/be_collapse.cpp
 
+        pgen/unit_tests/ct_corner.cpp
         pgen/unit_tests/eos_compose.cpp
         pgen/unit_tests/gauss_legendre.cpp
 

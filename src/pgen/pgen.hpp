@@ -78,6 +78,7 @@ class ProblemGenerator {
   void BECollapse(ParameterInput *pin, const bool restart);
 
   // predefined problem generator functions for unit tests
+  void CTCorner(ParameterInput *pin, const bool restart);
   void EOSCompose(ParameterInput *pin, const bool restart);
   void GaussLegendre(ParameterInput *pin, const bool restart);
 
