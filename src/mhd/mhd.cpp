@@ -163,10 +163,16 @@ MHD::MHD(MeshBlockPack *ppack, ParameterInput *pin) :
   }
 
   // allocate boundary buffers for conserved (cell-centered) and face-centered variables
+  const bool sparse = pin->DoesParameterExist("time", "subcycling") &&
+      pin->GetString("time", "subcycling") == "level" &&
+      (!pin->DoesParameterExist("time", "sparse_buffers") ||
+       pin->GetBoolean("time", "sparse_buffers"));
   pbval_u = new MeshBoundaryValuesCC(ppack, pin, false);
-  pbval_u->InitializeBuffers((nmhd+nscalars));
+  pbval_u->InitializeBuffers(nmhd+nscalars, sparse ? BoundaryStorage::sparse_cc
+                                                 : BoundaryStorage::dense);
   pbval_b = new MeshBoundaryValuesFC(ppack, pin);
-  pbval_b->InitializeBuffers(3);
+  pbval_b->InitializeBuffers(3, sparse ? BoundaryStorage::sparse_fc
+                                     : BoundaryStorage::dense);
 
   // Orbital advection and shearing box BCs (if requested in input file)
   if (pin->DoesBlockExist("shearing_box")) {

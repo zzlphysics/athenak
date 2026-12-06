@@ -679,6 +679,10 @@ void MeshRefinement::RedistAndRefineMeshBlocks(ParameterInput *pin, int nnew, in
   }
   pm->pmb_pack->pcoord->AugmentExcisionMasks = augment_excision_masks;
   pm->pmb_pack->pmb->SetNeighbors(pm->ptree, pm->rank_eachmb);
+  if (pm->pmb_pack->pmhd != nullptr) {
+    pm->pmb_pack->pmhd->pbval_u->RebuildSparseBuffers();
+    pm->pmb_pack->pmhd->pbval_b->RebuildSparseBuffers();
+  }
 
   // clean-up
   delete [] newtoold;

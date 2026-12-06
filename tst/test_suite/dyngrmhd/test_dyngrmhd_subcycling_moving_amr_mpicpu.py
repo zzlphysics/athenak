@@ -153,7 +153,8 @@ def _read_dumps(run_dir: Path, variable: str):
     return [(path, bin_convert.read_binary(str(path))) for path in paths]
 
 
-def test_level_scratch_matches_full_pack(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option", ["level_scratch", "sparse_buffers"])
+def test_level_scratch_matches_full_pack(tmp_path, monkeypatch, option):
     """AMR remaps block IDs and reuses rows across levels on three MPI ranks."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
     from compare_athenak_restart_payloads import compare_restart_payloads
@@ -162,11 +163,24 @@ def test_level_scratch_matches_full_pack(tmp_path, monkeypatch):
     compact.mkdir()
     full.mkdir()
     compact_log = _run_timed_mpi(compact, ranks=3)
-    full_log = _run_timed_mpi(full, ranks=3, overrides=("time/level_scratch=false",))
+    full_log = _run_timed_mpi(full, ranks=3, overrides=(f"time/{option}=false",))
     sizes = re.findall(r"Level scratch rows on rank 0 = (\d+) \(pack capacity (\d+)\)",
                        compact_log)
     assert sizes and all(0 < int(n) < int(cap) for n, cap in sizes)
-    assert "Level scratch rows" not in full_log
+    if option == "level_scratch":
+        assert "Level scratch rows" not in full_log
+    else:
+        assert "Level scratch rows" in full_log
+        assert "Sparse boundary bytes" not in full_log
+        pools = re.findall(
+            r"Sparse boundary bytes on rank 0 (CC|FC) vars (\d+)/(\d+) "
+            r"flux (\d+)/(\d+) reg (\d+)/(\d+) offsets (\d+)", compact_log
+        )
+        assert {entry[0] for entry in pools} == {"CC", "FC"}
+        for _, *sizes in pools:
+            v, dv, f, df, r, dr, offsets = map(int, sizes)
+            assert 0 < v + f + r + offsets < dv + df + dr
+            assert 0 < r < dr
     for field in (STATE_VARIABLE, DIVB_VARIABLE):
         a = _latest_by_cycle(_read_dumps(compact, field))
         b = _latest_by_cycle(_read_dumps(full, field))

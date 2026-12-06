@@ -368,6 +368,31 @@ source revisions can differ numerically even when the option is off. Compare
 restart topology and binary payloads separately from the parameter text.
 The global-timestep path always uses full storage.
 
+With `time/subcycling = level`, MHD also enables `time/sparse_buffers` by
+default, independently of `time/level_scratch`. Ghost and flux messages use
+the size required by each actual neighbor. Local transfers write directly to
+the receiving block. Separate pools retain integrated fluxes and EMFs across
+child steps, with outbound registers only for remote coarse neighbors.
+Synchronized regrids rebuild the message offsets after the new neighbors are
+known. Each pool keeps its largest allocation so far. Memory use therefore
+depends on the mesh topology and rank partition as well as the block count.
+
+When a pool grows, rank 0 prints the allocated and dense reference byte counts
+as `allocated/dense` for variables, transient flux messages and registers.
+Add the separate device offset bytes to the allocated counts. Use the latest
+line for each of CC and FC. These figures exclude other solver allocations and
+the CUDA context.
+
+For a comparison using the original boundary layout with compact level scratch,
+pass the following override file with `-i` alongside `-r checkpoint.rst`.
+
+```ini
+<time>
+level_scratch = true
+sparse_buffers = false
+<par_end>
+```
+
 The validated path supports multilevel static SMR and synchronized moving AMR, including
 weighted load balancing over multiple MPI ranks.  Shared restart files may be resumed with
 a different rank count.  Per-rank restart files record their writer partition, AMR

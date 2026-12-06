@@ -41,9 +41,9 @@ void ValidateFluxRegistersFC(MeshBoundaryBuffer *rbuf, const int nnghbr,
                              const int nmb) {
   for (int n=0; n<nnghbr && IsFCFluxBuffer(n); ++n) {
     const int ndata = 3*rbuf[n].iflxc_ndat;
-    if (ndata > 0 &&
-        (rbuf[n].flux_reg.extent_int(0) < nmb ||
-         rbuf[n].flux_reg.extent_int(1) < ndata)) {
+    if (rbuf[n].flux_reg.host_offsets == nullptr && ndata > 0 &&
+        (rbuf[n].flux_reg.values.extent_int(0) < nmb ||
+         rbuf[n].flux_reg.values.extent_int(1) < ndata)) {
       FluxRegisterFCError("register operation called before initialization");
     }
   }
@@ -68,14 +68,15 @@ void MeshBoundaryValuesFC::InitializeFluxRegistersFC() {
     FluxRegisterFCError("level registers require a multilevel mesh");
   }
 
+  if (storage_ == BoundaryStorage::sparse_fc) return;
   const int nmb = std::max(pmy_pack->nmb_thispack,
                            pmy_pack->pmesh->nmb_maxperrank);
   const int nnghbr = pmy_pack->pmb->nnghbr;
 
   bool any_initialized = false;
   for (int n=0; n<nnghbr && IsFCFluxBuffer(n); ++n) {
-    any_initialized = any_initialized || (recvbuf[n].flux_reg.extent_int(0) > 0) ||
-                      (sendbuf[n].flux_reg.extent_int(0) > 0);
+    any_initialized = any_initialized || (recvbuf[n].flux_reg.values.extent_int(0) > 0) ||
+                      (sendbuf[n].flux_reg.values.extent_int(0) > 0);
   }
   if (any_initialized) {
     ValidateFluxRegistersFC(recvbuf, nnghbr, nmb);
@@ -87,12 +88,12 @@ void MeshBoundaryValuesFC::InitializeFluxRegistersFC() {
     const int recv_ndata = 3*recvbuf[n].iflxc_ndat;
     const int send_ndata = 3*sendbuf[n].iflxc_ndat;
     if (recv_ndata > 0) {
-      Kokkos::realloc(recvbuf[n].flux_reg, nmb, recv_ndata);
-      Kokkos::deep_copy(recvbuf[n].flux_reg, 0.0);
+      Kokkos::realloc(recvbuf[n].flux_reg.values, nmb, recv_ndata);
+      Kokkos::deep_copy(recvbuf[n].flux_reg.values, 0.0);
     }
     if (send_ndata > 0) {
-      Kokkos::realloc(sendbuf[n].flux_reg, nmb, send_ndata);
-      Kokkos::deep_copy(sendbuf[n].flux_reg, 0.0);
+      Kokkos::realloc(sendbuf[n].flux_reg.values, nmb, send_ndata);
+      Kokkos::deep_copy(sendbuf[n].flux_reg.values, 0.0);
     }
   }
 }
@@ -110,6 +111,7 @@ TaskStatus MeshBoundaryValuesFC::ResetFluxRegistersFC(int coarse_level) {
   ValidateFluxRegistersFC(recvbuf, nnghbr, nmb);
   ValidateFluxRegistersFC(sendbuf, nnghbr, nmb);
 
+  const int my_rank = global_variable::my_rank;
   auto &nghbr = pmy_pack->pmb->nghbr;
   auto &mblev = pmy_pack->pmb->mb_lev;
   auto &rbuf = recvbuf;
@@ -136,7 +138,8 @@ TaskStatus MeshBoundaryValuesFC::ResetFluxRegistersFC(int coarse_level) {
       }
       if ((mblev.d_view(m) == coarse_level + 1) &&
           (nghbr.d_view(m,n).gid >= 0) &&
-          (nghbr.d_view(m,n).lev == coarse_level)) {
+          (nghbr.d_view(m,n).lev == coarse_level) &&
+          (nghbr.d_view(m,n).rank != my_rank)) {
         Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember, send_ndata),
         [&](const int q) {
           outbound(m,q) = 0.0;
@@ -466,9 +469,9 @@ TaskStatus MeshBoundaryValuesFC::ExchangeFluxRegistersFC(int coarse_level) {
         FluxRegisterFCError("receive request was still active at register exchange");
       }
       const int data_size = 3*recvbuf[n].iflxc_ndat;
-      auto recv_ptr = Kokkos::subview(recvbuf[n].flux, m, Kokkos::ALL);
+      auto recv_ptr = recvbuf[n].flux.Message(m, data_size);
       const int tag = CreateBvals_MPI_Tag(m, n);
-      const int ierr = MPI_Irecv(recv_ptr.data(), data_size, MPI_ATHENA_REAL,
+      const int ierr = MPI_Irecv(recv_ptr, data_size, MPI_ATHENA_REAL,
                                  nghbr.h_view(m,n).rank, tag, comm_flux,
                                  &(recvbuf[n].flux_req[m]));
       if (ierr != MPI_SUCCESS) no_errors = false;
@@ -493,8 +496,8 @@ TaskStatus MeshBoundaryValuesFC::ExchangeFluxRegistersFC(int coarse_level) {
                       pmy_pack->pmesh->gids_eachrank[drank];
       const int tag = CreateBvals_MPI_Tag(lid, dn);
       const int data_size = 3*sendbuf[n].iflxc_ndat;
-      auto send_ptr = Kokkos::subview(sendbuf[n].flux_reg, m, Kokkos::ALL);
-      const int ierr = MPI_Isend(send_ptr.data(), data_size, MPI_ATHENA_REAL,
+      auto send_ptr = sendbuf[n].flux_reg.Message(m, data_size);
+      const int ierr = MPI_Isend(send_ptr, data_size, MPI_ATHENA_REAL,
                                  drank, tag, comm_flux,
                                  &(sendbuf[n].flux_req[m]));
       if (ierr != MPI_SUCCESS) no_errors = false;
@@ -903,9 +906,9 @@ TaskStatus MeshBoundaryValuesFC::PackAndSendFluxFC(DvceEdgeFld4D<Real> &storage,
           } else if ( nghbr.h_view(m,n).lev == pmy_pack->pmb->mb_lev.h_view(m) ) {
             data_size *= sendbuf[n].iflxs_ndat;
           }
-          auto send_ptr = Kokkos::subview(sendbuf[n].flux, m, Kokkos::ALL);
+          auto send_ptr = sendbuf[n].flux.Message(m, data_size);
 
-          int ierr = MPI_Isend(send_ptr.data(), data_size, MPI_ATHENA_REAL, drank, tag,
+          int ierr = MPI_Isend(send_ptr, data_size, MPI_ATHENA_REAL, drank, tag,
                                comm_flux, &(sendbuf[n].flux_req[m]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
         }
@@ -1030,8 +1033,12 @@ TaskStatus MeshBoundaryValuesFC::LoadFluxRegistersFC(
   Kokkos::deep_copy(flx_scratch.x1e, 0.0);
   Kokkos::deep_copy(flx_scratch.x2e, 0.0);
   Kokkos::deep_copy(flx_scratch.x3e, 0.0);
-  for (int n=0; n<nnghbr && IsFCFluxBuffer(n); ++n) {
-    Kokkos::deep_copy(rbuf[n].flux, 0.0);
+  if (storage_ == BoundaryStorage::sparse_fc) {
+    Kokkos::deep_copy(pools_[recv_flux], 0.0);
+  } else {
+    for (int n=0; n<nnghbr && IsFCFluxBuffer(n); ++n) {
+      Kokkos::deep_copy(rbuf[n].flux.values, 0.0);
+    }
   }
 
   Kokkos::TeamPolicy<> policy(DevExeSpace(), nmb*nnghbr, Kokkos::AUTO);
@@ -1731,10 +1738,10 @@ TaskStatus MeshBoundaryValuesFC::InitFluxRecv(const int nvars) {
           } else if ( nghbr.h_view(m,n).lev == pmy_pack->pmb->mb_lev.h_view(m) ) {
             data_size *= recvbuf[n].iflxs_ndat;
           }
-          auto recv_ptr = Kokkos::subview(recvbuf[n].flux, m, Kokkos::ALL);
+          auto recv_ptr = recvbuf[n].flux.Message(m, data_size);
 
           // Post non-blocking receive for this buffer on this MeshBlock
-          int ierr = MPI_Irecv(recv_ptr.data(), data_size, MPI_ATHENA_REAL, drank, tag,
+          int ierr = MPI_Irecv(recv_ptr, data_size, MPI_ATHENA_REAL, drank, tag,
                                comm_flux, &(recvbuf[n].flux_req[m]));
           if (ierr != MPI_SUCCESS) {no_errors=false;}
         }

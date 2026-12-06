@@ -54,6 +54,41 @@ struct MeshBufferIndcs {
 };
 
 //----------------------------------------------------------------------------------------
+//! One contiguous message per (neighbor slot, local block). In sparse mode the
+//! two offset pointers refer to the same prefix table on host and device. One
+//! allocation is shared by all slots of a given message kind and direction.
+struct MeshBufferData {
+  DvceArray2D<Real> values;
+  const size_t *device_offsets = nullptr;
+  const size_t *host_offsets = nullptr;
+
+  KOKKOS_INLINE_FUNCTION
+  Real &operator()(int m, int q) const {
+    if (device_offsets == nullptr) return values(m,q);
+    const size_t start = device_offsets[m];
+#ifdef KOKKOS_ENABLE_DEBUG_BOUNDS_CHECK
+    if (q < 0 || start + q >= device_offsets[m+1]) {
+      Kokkos::abort("Invalid sparse boundary message index");
+    }
+#endif
+    return values(0,start + q);
+  }
+
+  // The MPI request and tag still refer to the original block ID. Check the
+  // wire length against this row before exposing a pointer to CUDA-aware MPI.
+  Real *Message(int m, int count) const {
+    if (host_offsets == nullptr) return values.data() + m*values.stride_0();
+    const size_t start = host_offsets[m];
+    if (count < 0 || start + count != host_offsets[m+1]) {
+      Kokkos::abort("Sparse boundary message length mismatch");
+    }
+    return values.data() + start;
+  }
+};
+
+enum class BoundaryStorage { dense, sparse_cc, sparse_fc };
+
+//----------------------------------------------------------------------------------------
 //! \struct MeshBoundaryBuffer
 //! \brief container for index ranges, storage, and flags for boundary buffers
 
@@ -74,10 +109,9 @@ struct MeshBoundaryBuffer {
   // Maximum number of data elements (bie-bis+1) across 3 components of above
   int isame_ndat, isame_z4c_ndat, icoar_ndat, ifine_ndat, iflxs_ndat, iflxc_ndat;
 
-  // 2D Views that store buffer data on device, dimensioned (nmb, ndata).  flux_reg is
-  // deliberately not allocated by AllocateBuffers(); level subcycling opts in through
-  // the derived boundary class, so the legacy stepping path has no register allocation.
-  DvceArray2D<Real> vars, flux, flux_reg;
+  // Integrated fluxes must survive recursive child steps. They never share
+  // storage with transient ghost or flux messages.
+  MeshBufferData vars, flux, flux_reg;
 
 #if MPI_PARALLEL_ENABLED
   // vectors of length (number of MBs) to hold MPI requests
@@ -91,13 +125,13 @@ struct MeshBoundaryBuffer {
     // With Z4c, buffers may contain BOTH same and coarse data
     if (is_z4c) {
       int nmax = std::max(isame_z4c_ndat, std::max(icoar_ndat, ifine_ndat) );
-      Kokkos::realloc(vars, nmb, (nvars*nmax));
+      Kokkos::realloc(vars.values, nmb, (nvars*nmax));
     } else {
       int nmax = std::max(isame_ndat, std::max(icoar_ndat, ifine_ndat) );
-      Kokkos::realloc(vars, nmb, (nvars*nmax));
+      Kokkos::realloc(vars.values, nmb, (nvars*nmax));
     }
     int nmax = std::max(iflxs_ndat, iflxc_ndat);
-    Kokkos::realloc(flux, nmb, (nvars*nmax));
+    Kokkos::realloc(flux.values, nmb, (nvars*nmax));
   }
 };
 
@@ -129,7 +163,8 @@ class MeshBoundaryValues {
   //functions
   virtual void InitSendIndices(MeshBoundaryBuffer &buf,int x,int y,int z,int a,int b)=0;
   virtual void InitRecvIndices(MeshBoundaryBuffer &buf,int x,int y,int z,int a,int b)=0;
-  void InitializeBuffers(const int nvar);
+  void InitializeBuffers(int nvar, BoundaryStorage storage = BoundaryStorage::dense);
+  void RebuildSparseBuffers();
 
   TaskStatus InitRecv(const int nvar);
   virtual TaskStatus InitFluxRecv(const int nvar)=0;
@@ -151,6 +186,12 @@ class MeshBoundaryValues {
   // must use pointer to MBPack and not parent physics module since parent can be one of
   // many types (Hydro, MHD, Radiation, Z4c, etc.)
   MeshBlockPack* pmy_pack;
+  BoundaryStorage storage_ = BoundaryStorage::dense;
+  int nvars_ = 0;
+  // Separate pools allow receives, sends and time integration to overlap.
+  enum Pool {send_vars, recv_vars, send_flux, recv_flux, send_reg, recv_reg, npools};
+  DualArray3D<size_t> offsets_;
+  DvceArray2D<Real> pools_[npools];
   bool is_z4c_;   // flag to denote if this BoundaryValues is for Z4c module
 };
 
