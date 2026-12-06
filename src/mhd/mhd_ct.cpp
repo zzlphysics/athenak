@@ -35,9 +35,9 @@ TaskStatus MHD::CT(Driver *pdriver, int stage) {
   Real beta_dt = (pdriver->beta[stage-1])*(pmy_pack->pmesh->dt);
   bool &multi_d = pmy_pack->pmesh->multi_d;
   bool &three_d = pmy_pack->pmesh->three_d;
-  auto e1 = efld.x1e;
-  auto e2 = efld.x2e;
-  auto e3 = efld.x3e;
+  auto e1 = pmy_pack->Stage(efld.x1e);
+  auto e2 = pmy_pack->Stage(efld.x2e);
+  auto e3 = pmy_pack->Stage(efld.x3e);
   auto &mbsize = pmy_pack->pmb->mb_size;
 
   //---- update B1 (only for 2D/3D problems)
@@ -105,9 +105,9 @@ void MHD::ApplyEMFReflux() {
 
   const bool multi_d = pmy_pack->pmesh->multi_d;
   const bool three_d = pmy_pack->pmesh->three_d;
-  auto e1 = efld.x1e;
-  auto e2 = efld.x2e;
-  auto e3 = efld.x3e;
+  auto e1 = pmy_pack->Stage(efld.x1e);
+  auto e2 = pmy_pack->Stage(efld.x2e);
+  auto e3 = pmy_pack->Stage(efld.x3e);
   auto &mbsize = pmy_pack->pmb->mb_size;
 
   if (multi_d) {

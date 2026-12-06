@@ -6,6 +6,7 @@
 //! \file meshblock_pack.cpp
 //  \brief implementation of constructor and functions in MeshBlockPack class
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <utility>
@@ -86,6 +87,10 @@ MeshBlockPack::~MeshBlockPack() {
 
 void MeshBlockPack::AddMeshBlocks(ParameterInput *pin) {
   pmb = new MeshBlock(this, gids, nmb_thispack);
+  level_scratch = pin->DoesParameterExist("time", "subcycling") &&
+                  pin->GetString("time", "subcycling") == "level" &&
+                  (!pin->DoesParameterExist("time", "level_scratch") ||
+                   pin->GetBoolean("time", "level_scratch"));
   RebuildActiveBlockLists();
 }
 
@@ -111,10 +116,12 @@ void MeshBlockPack::RebuildActiveBlockLists() {
   }
 
   // Reserve one identity-map segment followed by one segment grouped by level.
+  max_level_blocks = 0;
   int next_offset = nmb_thispack;
   for (int level=0; level<=highest_level; ++level) {
     level_offsets[level] = next_offset;
     next_offset += level_counts[level];
+    max_level_blocks = std::max(max_level_blocks, level_counts[level]);
   }
   int list_size = (next_offset > 0) ? next_offset : 1;
   Kokkos::realloc(active_lids, list_size);
@@ -122,10 +129,17 @@ void MeshBlockPack::RebuildActiveBlockLists() {
   for (int m=0; m<nmb_thispack; ++m) {
     active_lids.h_view(m) = m;
   }
+  if (level_scratch) Kokkos::realloc(scratch_rows, nmb_thispack);
   std::vector<int> next_lid = level_offsets;
   for (int m=0; m<nmb_thispack; ++m) {
     int level = pmb->mb_lev.h_view(m);
-    active_lids.h_view(next_lid[level]++) = m;
+    const int entry = next_lid[level]++;
+    active_lids.h_view(entry) = m;
+    if (level_scratch) scratch_rows.h_view(m) = entry - level_offsets[level];
+  }
+  if (level_scratch) {
+    scratch_rows.template modify<HostMemSpace>();
+    scratch_rows.template sync<DevExeSpace>();
   }
   active_lids.template modify<HostMemSpace>();
   active_lids.template sync<DevExeSpace>();

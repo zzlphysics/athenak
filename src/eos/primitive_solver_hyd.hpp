@@ -339,10 +339,12 @@ class PrimitiveSolverHydro {
     return;
   }
 
-  template<bool RECORD_FOFC_REASON = false, bool RECORD_C2P_TELEMETRY = false>
+  // FOFC tests use level-local trial states. Physical projections use full Views.
+  template<bool RECORD_FOFC_REASON = false, bool RECORD_C2P_TELEMETRY = false,
+           class StateView>
   dyngr::C2PProjectionStats ConsToPrim(
-      DvceArray5D<Real> &cons, const DvceFaceFld4D<Real> &bfc,
-      DvceArray5D<Real> &bcc0, DvceArray5D<Real> &prim,
+      StateView &cons, const DvceFaceFld4D<Real> &bfc,
+      StateView &bcc0, DvceArray5D<Real> &prim,
       DvceArray5D<Real> &temperature,
       const int il, const int iu, const int jl, const int ju,
       const int kl, const int ku, bool floors_only=false,

@@ -48,18 +48,18 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::FOFC(Driver *pdriver, int stage) {
   auto active_lids = pmy_pack->active_lids.d_view;
   int active_offset = pmy_pack->active_offset;
   int nmb_active = pmy_pack->nmb_active;
-  auto flx1 = pmy_pack->pmhd->uflx.x1f;
-  auto flx2 = pmy_pack->pmhd->uflx.x2f;
-  auto flx3 = pmy_pack->pmhd->uflx.x3f;
+  auto flx1 = pmy_pack->Stage(pmy_pack->pmhd->uflx.x1f);
+  auto flx2 = pmy_pack->Stage(pmy_pack->pmhd->uflx.x2f);
+  auto flx3 = pmy_pack->Stage(pmy_pack->pmhd->uflx.x3f);
   auto &size = pmy_pack->pmb->mb_size;
 
   auto &bcc0_ = pmy_pack->pmhd->bcc0;
-  auto &e3x1_ = pmy_pack->pmhd->e3x1;
-  auto &e2x1_ = pmy_pack->pmhd->e2x1;
-  auto &e1x2_ = pmy_pack->pmhd->e1x2;
-  auto &e3x2_ = pmy_pack->pmhd->e3x2;
-  auto &e2x3_ = pmy_pack->pmhd->e2x3;
-  auto &e1x3_ = pmy_pack->pmhd->e1x3;
+  auto e3x1_ = pmy_pack->Stage(pmy_pack->pmhd->e3x1);
+  auto e2x1_ = pmy_pack->Stage(pmy_pack->pmhd->e2x1);
+  auto e1x2_ = pmy_pack->Stage(pmy_pack->pmhd->e1x2);
+  auto e3x2_ = pmy_pack->Stage(pmy_pack->pmhd->e3x2);
+  auto e2x3_ = pmy_pack->Stage(pmy_pack->pmhd->e2x3);
+  auto e1x3_ = pmy_pack->Stage(pmy_pack->pmhd->e1x3);
 
   int &nmhd_ = pmy_pack->pmhd->nmhd;
   int &nscal_ = pmy_pack->pmhd->nscalars;
@@ -85,8 +85,8 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::FOFC(Driver *pdriver, int stage) {
 
     auto &u0_ = pmy_pack->pmhd->u0;
     auto &u1_ = pmy_pack->pmhd->u1;
-    auto &utest_ = pmy_pack->pmhd->utest;
-    auto &bcctest_ = pmy_pack->pmhd->bcctest;
+    auto utest_ = pmy_pack->Stage(pmy_pack->pmhd->utest);
+    auto bcctest_ = pmy_pack->Stage(pmy_pack->pmhd->bcctest);
     auto &b1_ = pmy_pack->pmhd->b1;
     auto fofc_ = pmy_pack->pmhd->fofc;
     auto fofc_scal_ = pmy_pack->pmhd->fofc_scal;
@@ -550,7 +550,7 @@ void DynGRMHDPS<EOSPolicy, ErrorPolicy>::FOFC(Driver *pdriver, int stage) {
 
     auto &u0_ = pmy_pack->pmhd->u0;
     auto &u1_ = pmy_pack->pmhd->u1;
-    auto &utest_ = pmy_pack->pmhd->utest;
+    auto utest_ = pmy_pack->Stage(pmy_pack->pmhd->utest);
 
     // Estimate updated density
     par_for_active("FOFC-scalar-state", DevExeSpace(), active_lids, active_offset,

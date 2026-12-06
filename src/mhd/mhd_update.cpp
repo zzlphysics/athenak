@@ -39,9 +39,9 @@ TaskStatus MHD::RKUpdate(Driver *pdriver, int stage) {
   int nv1 = nmhd + nscalars - 1;
   auto u0_ = u0;
   auto u1_ = u1;
-  auto flx1 = uflx.x1f;
-  auto flx2 = uflx.x2f;
-  auto flx3 = uflx.x3f;
+  auto flx1 = pmy_pack->Stage(uflx.x1f);
+  auto flx2 = pmy_pack->Stage(uflx.x2f);
+  auto flx3 = pmy_pack->Stage(uflx.x3f);
   auto &mbsize = pmy_pack->pmb->mb_size;
 
   // hierarchical parallel loop that updates conserved variables to intermediate step

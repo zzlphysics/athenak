@@ -158,7 +158,8 @@ TaskStatus MeshBoundaryValuesFC::ResetFluxRegistersFC(int coarse_level) {
 //! coarse key.  The register therefore stores the time-integrated fine-minus-coarse EMF.
 
 TaskStatus MeshBoundaryValuesFC::AccumulateFluxRegistersFC(
-    DvceEdgeFld4D<Real> &flx, Real stage_weight) {
+    DvceEdgeFld4D<Real> &storage, Real stage_weight) {
+  auto flx = pmy_pack->Stage(storage);
   const int nmb = pmy_pack->nmb_thispack;
   const int nnghbr = pmy_pack->pmb->nnghbr;
   ValidateFluxRegistersFC(recvbuf, nnghbr, nmb);
@@ -571,8 +572,9 @@ TaskStatus MeshBoundaryValuesFC::PackAndSendFluxFC(DvceEdgeFld4D<Real> &flx) {
 //! combine those through a time-integrated EMF register instead of replacing a coarse
 //! RK-stage value with a fine RK-stage value at a different physical time.
 
-TaskStatus MeshBoundaryValuesFC::PackAndSendFluxFC(DvceEdgeFld4D<Real> &flx,
+TaskStatus MeshBoundaryValuesFC::PackAndSendFluxFC(DvceEdgeFld4D<Real> &storage,
                                                     bool same_level_only) {
+  auto flx = pmy_pack->Stage(storage);
   // create local references for variables in kernel
   int nmb = pmy_pack->nmb_thispack;
   int nnghbr = pmy_pack->pmb->nnghbr;
@@ -1023,8 +1025,8 @@ TaskStatus MeshBoundaryValuesFC::LoadFluxRegistersFC(
   auto &rbuf = recvbuf;
 
   // The edge fields and transient receive buffers are disposable scratch at a level
-  // synchronization point.  Clearing every row prevents a non-active level from seeing
-  // stale stage communication when the legacy summation kernels traverse the whole pack.
+  // synchronization point. Only the active level may write shared scratch rows.
+  // Receive buffers and integrated registers retain their original block indexing.
   Kokkos::deep_copy(flx_scratch.x1e, 0.0);
   Kokkos::deep_copy(flx_scratch.x2e, 0.0);
   Kokkos::deep_copy(flx_scratch.x3e, 0.0);
@@ -1077,8 +1079,10 @@ TaskStatus MeshBoundaryValuesFC::LoadFluxRegistersFC(
 //! flux (e.g. EMF) array if input argument 'same_level=true', or sums boundary buffer
 //! fluxes from neighboring MeshBlocks at a finer level into flux array otherwise.
 
-void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
+void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &storage,
                                           const bool same_level, DvceArray2D<int> &nflx) {
+  auto flx = pmy_pack->Stage(storage);
+  const int active_level = pmy_pack->active_level;
   // create local references for variables in kernel
   int nmb = pmy_pack->nmb_thispack;
   int nnghbr = pmy_pack->pmb->nnghbr;
@@ -1092,6 +1096,7 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
   Kokkos::TeamPolicy<> policy(DevExeSpace(), (3*nmb), Kokkos::AUTO);
   Kokkos::parallel_for("RecvBuff", policy, KOKKOS_LAMBDA(TeamMember_t tmember) {
     const int m = tmember.league_rank()/3;
+    if (active_level >= 0 && mblev.d_view(m) != active_level) return;
     const int v = tmember.league_rank()%3;
 
     // scalar loop over neighbors (except corners) to prevent race condition in sums
@@ -1287,8 +1292,10 @@ void MeshBoundaryValuesFC::SumBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
 //! MeshBlocks at a finer level, so that boundary buffer fluxes from finer level can be
 //! summed (averaged) in place.
 
-void MeshBoundaryValuesFC::ZeroFluxesAtBoundaryWithFiner(DvceEdgeFld4D<Real> &flx,
+void MeshBoundaryValuesFC::ZeroFluxesAtBoundaryWithFiner(DvceEdgeFld4D<Real> &storage,
                                                          DvceArray2D<int> &nflx) {
+  auto flx = pmy_pack->Stage(storage);
+  const int active_level = pmy_pack->active_level;
   // create local references for variables in kernel
   int nmb = pmy_pack->nmb_thispack;
   int nnghbr = pmy_pack->pmb->nnghbr;
@@ -1300,6 +1307,7 @@ void MeshBoundaryValuesFC::ZeroFluxesAtBoundaryWithFiner(DvceEdgeFld4D<Real> &fl
   Kokkos::TeamPolicy<> policy(DevExeSpace(), (3*nmb*nnghbr), Kokkos::AUTO);
   Kokkos::parallel_for("RecvBuff", policy, KOKKOS_LAMBDA(TeamMember_t tmember) {
     const int m = (tmember.league_rank())/(3*nnghbr);
+    if (active_level >= 0 && mblev.d_view(m) != active_level) return;
     const int n = (tmember.league_rank() - m*(3*nnghbr))/3;
     const int v = (tmember.league_rank() - m*(3*nnghbr) - 3*n);
 
@@ -1433,9 +1441,11 @@ void MeshBoundaryValuesFC::ZeroFluxesAtBoundaryWithFiner(DvceEdgeFld4D<Real> &fl
 //! \brief Applies appropriate average to summed boundary fluxes, depending on number of
 //! elements being averaged together.
 
-void MeshBoundaryValuesFC::AverageBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
+void MeshBoundaryValuesFC::AverageBoundaryFluxes(DvceEdgeFld4D<Real> &storage,
                                                  DvceArray2D<int> &nflx,
                                                  const bool same_level_only) {
+  auto flx = pmy_pack->Stage(storage);
+  const int active_level = pmy_pack->active_level;
   // create local references for variables in kernel
   int nmb = pmy_pack->nmb_thispack;
   int nnghbr = pmy_pack->pmb->nnghbr;
@@ -1450,6 +1460,7 @@ void MeshBoundaryValuesFC::AverageBoundaryFluxes(DvceEdgeFld4D<Real> &flx,
   Kokkos::TeamPolicy<> policy(DevExeSpace(), (3*nmb*nnghbr), Kokkos::AUTO);
   Kokkos::parallel_for("RecvBuff", policy, KOKKOS_LAMBDA(TeamMember_t tmember) {
     const int m = (tmember.league_rank())/(3*nnghbr);
+    if (active_level >= 0 && mblev.d_view(m) != active_level) return;
     const int n = (tmember.league_rank() - m*(3*nnghbr))/3;
     const int v = (tmember.league_rank() - m*(3*nnghbr) - 3*n);
     // only average when

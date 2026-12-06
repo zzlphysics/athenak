@@ -674,6 +674,9 @@ void MeshRefinement::RedistAndRefineMeshBlocks(ParameterInput *pin, int nnew, in
   delete (pm->pmb_pack->pcoord);
   pm->pmb_pack->AddMeshBlocks(pin);
   pm->pmb_pack->AddCoordinates(pin);
+  if (pm->pmb_pack->level_scratch && pm->pmb_pack->pmhd != nullptr) {
+    pm->pmb_pack->pmhd->EnsureStageScratch(pm->pmb_pack->max_level_blocks);
+  }
   pm->pmb_pack->pcoord->AugmentExcisionMasks = augment_excision_masks;
   pm->pmb_pack->pmb->SetNeighbors(pm->ptree, pm->rank_eachmb);
 

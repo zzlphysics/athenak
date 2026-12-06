@@ -340,6 +340,34 @@ data, accumulates conserved-variable flux registers, and applies a constrained-t
 EMF reflux-curl whenever a child catches its parent.  Regridding, diagnostics, output, and
 restart are permitted only at synchronized root-level endpoints.
 
+Level subcycling shares the MHD stage workspace across levels by default. Each rank
+allocates one row per block on its largest local level for the face fluxes, electric
+fields and FOFC trial states. After each synchronized regrid the rank rebuilds its row
+map and grows the workspace if necessary. The allocation retains its high-water mark.
+The rank-zero log reports its row count at allocation and growth. Other ranks may have
+different counts.
+
+The RK state, boundary buffers, time-integrated flux and EMF registers and diagnostics
+keep their original block IDs. The restart layout and the hard limit
+`mesh_refinement/max_nmb_per_rank` are unchanged. For an allocation comparison, add
+`level_scratch = false` to the `<time>` input block. As with other AthenaK parameters,
+command-line overrides require the key to exist in the input or restart header.
+Older level-subcycling checkpoints without the key use the compact workspace.
+To test full storage on such a checkpoint, pass both `-r checkpoint.rst` and
+`-i override.athinput`, with the following contents in the override file, and
+use a separate output directory for each run.
+
+```ini
+<time>
+level_scratch = false
+<par_end>
+```
+
+Use a single executable for paired allocation tests. CUDA builds of different
+source revisions can differ numerically even when the option is off. Compare
+restart topology and binary payloads separately from the parameter text.
+The global-timestep path always uses full storage.
+
 The validated path supports multilevel static SMR and synchronized moving AMR, including
 weighted load balancing over multiple MPI ranks.  Shared restart files may be resumed with
 a different rank count.  Per-rank restart files record their writer partition, AMR

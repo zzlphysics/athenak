@@ -95,7 +95,7 @@ void SingleStateLLF_DYNGR(const PrimitiveSolverHydro<EOSPolicy, ErrorPolicy>& eo
 //! TODO: This could potentially be sped up by calculating the conserved variables without
 //  the help of PrimitiveSolver; there are redundant calculations with B^i v_i and W that
 //  may not be needed.
-template<int ivx, class EOSPolicy, class ErrorPolicy>
+template<int ivx, class EOSPolicy, class ErrorPolicy, class Flux, class EMF>
 KOKKOS_INLINE_FUNCTION
 void LLF_DYNGR(TeamMember_t const &member,
      const PrimitiveSolverHydro<EOSPolicy, ErrorPolicy>& eos,
@@ -106,7 +106,7 @@ void LLF_DYNGR(TeamMember_t const &member,
      const ScrArray2D<Real> &bl, const ScrArray2D<Real> &br, const DvceArray4D<Real> &bx,
      const int& nhyd, const int& nscal,
      const adm::ADM::ADM_vars& adm,
-     DvceArray5D<Real> flx, DvceArray4D<Real> ey, DvceArray4D<Real> ez) {
+     Flux flx, EMF ey, EMF ez) {
   par_for_inner(member, il, iu, [&](const int i) {
     constexpr int ibx = ivx - IVX;
     constexpr int iby = ((ivx - IVX) + 1)%3;

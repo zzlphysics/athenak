@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "parameter_input.hpp"
+#include "mesh/level_scratch.hpp"
 #include "coordinates/coordinates.hpp"
 #include "driver/driver.hpp"
 #include "tasklist/task_list.hpp"
@@ -66,6 +67,23 @@ class MeshBlockPack {
   int active_offset;               // first selected entry in active_lids
   int nmb_active;                  // number of selected MeshBlocks on this rank
   bool all_blocks_active;
+
+  // A scratch row may be reused as soon as a stage has deposited its fluxes.
+  // The largest locally occupied level sets the working set, including after AMR.
+  bool level_scratch = false;
+  DualArray1D<int> scratch_rows;
+  int max_level_blocks = 0;
+
+  template<class View>
+  StageView<View> Stage(const View &v) const {
+    return {v, scratch_rows.d_view.data()};
+  }
+  StageFaces Stage(const DvceFaceFld5D<Real> &f) const {
+    return {Stage(f.x1f), Stage(f.x2f), Stage(f.x3f)};
+  }
+  StageEdges Stage(const DvceEdgeFld4D<Real> &e) const {
+    return {Stage(e.x1e), Stage(e.x2e), Stage(e.x3e)};
+  }
 
   // following Grid/Physics objects are all pointers so they can be allocated after
   // MeshBlockPack is constructed with pointer to my_pack.

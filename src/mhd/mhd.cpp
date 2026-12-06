@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "athena.hpp"
+#include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh/mesh.hpp"
 #include "eos/eos.hpp"
@@ -380,31 +381,11 @@ MHD::MHD(MeshBlockPack *ppack, ParameterInput *pin) :
       Kokkos::realloc(b1.x2f, nmb, ncells3, ncells2+1, ncells1);
       Kokkos::realloc(b1.x3f, nmb, ncells3+1, ncells2, ncells1);
 
-      // allocate fluxes, electric fields
-      Kokkos::realloc(uflx.x1f, nmb, (nmhd+nscalars), ncells3, ncells2, ncells1+1);
-      Kokkos::realloc(uflx.x2f, nmb, (nmhd+nscalars), ncells3, ncells2+1, ncells1);
-      Kokkos::realloc(uflx.x3f, nmb, (nmhd+nscalars), ncells3+1, ncells2, ncells1);
-      Kokkos::realloc(efld.x1e, nmb, ncells3+1, ncells2+1, ncells1);
-      Kokkos::realloc(efld.x2e, nmb, ncells3+1, ncells2, ncells1+1);
-      Kokkos::realloc(efld.x3e, nmb, ncells3, ncells2+1, ncells1+1);
-
-      // allocate scratch arrays for face- and cell-centered E used in CornerE
-      Kokkos::realloc(e3x1, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e2x1, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e1x2, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e3x2, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e2x3, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e1x3, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e1_cc, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e2_cc, nmb, ncells3, ncells2, ncells1);
-      Kokkos::realloc(e3_cc, nmb, ncells3, ncells2, ncells1);
+      EnsureStageScratch(ppack->level_scratch ? ppack->max_level_blocks : nmb);
 
       // allocate array of flags used with FOFC
       if (use_fofc) {
-        int nvars = (pmy_pack->pcoord->is_dynamical_relativistic) ? nmhd+nscalars : nmhd;
         Kokkos::realloc(fofc,    nmb, ncells3, ncells2, ncells1);
-        Kokkos::realloc(utest,   nmb, nvars, ncells3, ncells2, ncells1);
-        Kokkos::realloc(bcctest, nmb, 3,    ncells3, ncells2, ncells1);
         Kokkos::deep_copy(fofc, false);
         if (nscalars > 0) {
           Kokkos::realloc(fofc_scal,    nmb, nscalars, ncells3, ncells2, ncells1);
@@ -417,6 +398,47 @@ MHD::MHD(MeshBlockPack *ppack, ParameterInput *pin) :
         }
       }
     }
+  }
+}
+
+//----------------------------------------------------------------------------------------
+//! Grow only at construction or a synchronized regrid. No stage data survives AMR.
+//! Keeping the high-water mark avoids repeated allocations as the holes move.
+void MHD::EnsureStageScratch(int nmb) {
+  if (nmb <= scratch_capacity_) return;
+  const auto &indcs = pmy_pack->pmesh->mb_indcs;
+  const int ncells1 = indcs.nx1 + 2*indcs.ng;
+  const int ncells2 = (indcs.nx2 > 1) ? indcs.nx2 + 2*indcs.ng : 1;
+  const int ncells3 = (indcs.nx3 > 1) ? indcs.nx3 + 2*indcs.ng : 1;
+
+  // allocate fluxes, electric fields
+  Kokkos::realloc(uflx.x1f, nmb, (nmhd+nscalars), ncells3, ncells2, ncells1+1);
+  Kokkos::realloc(uflx.x2f, nmb, (nmhd+nscalars), ncells3, ncells2+1, ncells1);
+  Kokkos::realloc(uflx.x3f, nmb, (nmhd+nscalars), ncells3+1, ncells2, ncells1);
+  Kokkos::realloc(efld.x1e, nmb, ncells3+1, ncells2+1, ncells1);
+  Kokkos::realloc(efld.x2e, nmb, ncells3+1, ncells2, ncells1+1);
+  Kokkos::realloc(efld.x3e, nmb, ncells3, ncells2+1, ncells1+1);
+
+  // allocate scratch arrays for face- and cell-centered E used in CornerE
+  Kokkos::realloc(e3x1, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e2x1, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e1x2, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e3x2, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e2x3, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e1x3, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e1_cc, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e2_cc, nmb, ncells3, ncells2, ncells1);
+  Kokkos::realloc(e3_cc, nmb, ncells3, ncells2, ncells1);
+
+  if (use_fofc) {
+    const int nvars = pmy_pack->pcoord->is_dynamical_relativistic ? nmhd+nscalars : nmhd;
+    Kokkos::realloc(utest, nmb, nvars, ncells3, ncells2, ncells1);
+    Kokkos::realloc(bcctest, nmb, 3, ncells3, ncells2, ncells1);
+  }
+  scratch_capacity_ = nmb;
+  if (pmy_pack->level_scratch && global_variable::my_rank == 0) {
+    std::cout << "Level scratch rows on rank 0 = " << nmb
+              << " (pack capacity " << u0.extent_int(0) << ")" << std::endl;
   }
 }
 

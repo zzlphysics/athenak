@@ -42,10 +42,10 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
 
   if (pmy_pack->pmesh->one_d) {
     // capture class variables for the kernels
-    auto e2 = efld.x2e;
-    auto e3 = efld.x3e;
-    auto e2x1_ = e2x1;
-    auto e3x1_ = e3x1;
+    auto e2 = pmy_pack->Stage(efld.x2e);
+    auto e3 = pmy_pack->Stage(efld.x3e);
+    auto e2x1_ = pmy_pack->Stage(e2x1);
+    auto e3x1_ = pmy_pack->Stage(e3x1);
     par_for_active("emf1", DevExeSpace(), active_lids, active_offset, nmb_active, is, ie+1,
     KOKKOS_LAMBDA(int m, int i) {
       e2(m,ks  ,js  ,i) = e2x1_(m,ks,js,i);
@@ -62,7 +62,7 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
     // Compute cell-centered E3 = -(v X B) = VyBx-VxBy
     auto w0_ = w0;
     auto bcc_ = bcc0;
-    auto e3cc_ = e3_cc;
+    auto e3cc_ = pmy_pack->Stage(e3_cc);
 
     // compute cell-centered EMF in dynamical GRMHD
     if (pmy_pack->padm != nullptr) {
@@ -159,15 +159,15 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
     }
 
     // capture class variables for the kernels
-    auto e1 = efld.x1e;
-    auto e2 = efld.x2e;
-    auto e3 = efld.x3e;
-    auto e2x1_ = e2x1;
-    auto e3x1_ = e3x1;
-    auto e1x2_ = e1x2;
-    auto e3x2_ = e3x2;
-    auto flx1 = uflx.x1f;
-    auto flx2 = uflx.x2f;
+    auto e1 = pmy_pack->Stage(efld.x1e);
+    auto e2 = pmy_pack->Stage(efld.x2e);
+    auto e3 = pmy_pack->Stage(efld.x3e);
+    auto e2x1_ = pmy_pack->Stage(e2x1);
+    auto e3x1_ = pmy_pack->Stage(e3x1);
+    auto e1x2_ = pmy_pack->Stage(e1x2);
+    auto e3x2_ = pmy_pack->Stage(e3x2);
+    auto flx1 = pmy_pack->Stage(uflx.x1f);
+    auto flx2 = pmy_pack->Stage(uflx.x2f);
 
     // integrate E3 to corner using SG07
     //  Note e1[is:ie,  js:je+1,ks:ke+1]
@@ -217,9 +217,9 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
     // E3=-(v X B)=VyBx-VxBy
     auto w0_ = w0;
     auto bcc_ = bcc0;
-    auto e1cc_ = e1_cc;
-    auto e2cc_ = e2_cc;
-    auto e3cc_ = e3_cc;
+    auto e1cc_ = pmy_pack->Stage(e1_cc);
+    auto e2cc_ = pmy_pack->Stage(e2_cc);
+    auto e3cc_ = pmy_pack->Stage(e3_cc);
 
     // compute cell-centered EMFs in dynamical GRMHD
     if (pmy_pack->padm != nullptr) {
@@ -329,18 +329,18 @@ TaskStatus MHD::CornerE(Driver *pdriver, int stage) {
     }
 
     // capture class variables for the kernels
-    auto e1 = efld.x1e;
-    auto e2 = efld.x2e;
-    auto e3 = efld.x3e;
-    auto e2x1_ = e2x1;
-    auto e3x1_ = e3x1;
-    auto e1x2_ = e1x2;
-    auto e3x2_ = e3x2;
-    auto e1x3_ = e1x3;
-    auto e2x3_ = e2x3;
-    auto flx1 = uflx.x1f;
-    auto flx2 = uflx.x2f;
-    auto flx3 = uflx.x3f;
+    auto e1 = pmy_pack->Stage(efld.x1e);
+    auto e2 = pmy_pack->Stage(efld.x2e);
+    auto e3 = pmy_pack->Stage(efld.x3e);
+    auto e2x1_ = pmy_pack->Stage(e2x1);
+    auto e3x1_ = pmy_pack->Stage(e3x1);
+    auto e1x2_ = pmy_pack->Stage(e1x2);
+    auto e3x2_ = pmy_pack->Stage(e3x2);
+    auto e1x3_ = pmy_pack->Stage(e1x3);
+    auto e2x3_ = pmy_pack->Stage(e2x3);
+    auto flx1 = pmy_pack->Stage(uflx.x1f);
+    auto flx2 = pmy_pack->Stage(uflx.x2f);
+    auto flx3 = pmy_pack->Stage(uflx.x3f);
 
     // Integrate E1, E2, E3 to corners
     //  Note e1[is:ie,  js:je+1,ks:ke+1]

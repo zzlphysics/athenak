@@ -153,6 +153,43 @@ def _read_dumps(run_dir: Path, variable: str):
     return [(path, bin_convert.read_binary(str(path))) for path in paths]
 
 
+def test_level_scratch_matches_full_pack(tmp_path, monkeypatch):
+    """AMR remaps block IDs and reuses rows across levels on three MPI ranks."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+    from compare_athenak_restart_payloads import compare_restart_payloads
+
+    compact, full = tmp_path / "compact", tmp_path / "full"
+    compact.mkdir()
+    full.mkdir()
+    compact_log = _run_timed_mpi(compact, ranks=3)
+    full_log = _run_timed_mpi(full, ranks=3, overrides=("time/level_scratch=false",))
+    sizes = re.findall(r"Level scratch rows on rank 0 = (\d+) \(pack capacity (\d+)\)",
+                       compact_log)
+    assert sizes and all(0 < int(n) < int(cap) for n, cap in sizes)
+    assert "Level scratch rows" not in full_log
+    for field in (STATE_VARIABLE, DIVB_VARIABLE):
+        a = _latest_by_cycle(_read_dumps(compact, field))
+        b = _latest_by_cycle(_read_dumps(full, field))
+        assert a.keys() == b.keys() == set(range(7))
+        for cycle, dump in a.items():
+            other = b[cycle]
+            _assert_same_topology(dump, other)
+            assert dump["time"] == other["time"]
+            for var in dump["var_names"]:
+                np.testing.assert_array_equal(
+                    _canonical_field(dump, var), _canonical_field(other, var)
+                )
+    # Compare parsed topology and the exact FP64 payload. The option in the input
+    # dump differs and the raw mesh header includes unused coarse-grid indices.
+    left = sorted((compact / "rst").glob("*.rst"))
+    right = sorted((full / "rst").glob("*.rst"))
+    assert len(left) == len(right) >= 2
+    for x, y in zip(left, right):
+        assert x.name == y.name
+        comparison = compare_restart_payloads(x, y)
+        assert comparison["match"], comparison
+
+
 def _restart_binary_payload_size(path: Path):
     contents = path.read_bytes()
     marker = b"<par_end>\n"

@@ -151,11 +151,12 @@ TaskStatus MeshBoundaryValuesCC::ResetFluxRegistersCC(int coarse_level) {
 //! synchronization point.
 
 TaskStatus MeshBoundaryValuesCC::AccumulateFluxRegistersCC(
-    DvceFaceFld5D<Real> &flx, Real stage_weight) {
+    DvceFaceFld5D<Real> &storage, Real stage_weight) {
+  auto flx = pmy_pack->Stage(storage);
   if (flux_reg_nvar_ <= 0) {
     FluxRegisterCCError("AccumulateFluxRegistersCC called before initialization");
   }
-  if (flx.x1f.extent_int(1) != flux_reg_nvar_) {
+  if (storage.x1f.extent_int(1) != flux_reg_nvar_) {
     FluxRegisterCCError("flux variable count does not match the allocated register");
   }
   if (!(stage_weight > 0.0)) {
@@ -511,6 +512,7 @@ TaskStatus MeshBoundaryValuesCC::ApplyFluxRegistersCC(
   Kokkos::deep_copy(flux_scratch.x2f, 0.0);
   Kokkos::deep_copy(flux_scratch.x3f, 0.0);
 
+  auto mismatch = pmy_pack->Stage(flux_scratch);
   Kokkos::TeamPolicy<> policy(DevExeSpace(), nmb*nnghbr*nvar, Kokkos::AUTO);
   Kokkos::parallel_for("materialize_cc_flux_register", policy,
   KOKKOS_LAMBDA(TeamMember_t tmember) {
@@ -543,7 +545,7 @@ TaskStatus MeshBoundaryValuesCC::ApplyFluxRegistersCC(
         k += kl;
         j += jl;
         const int q = j-jl + nj*(k-kl + nk*v);
-        flux_scratch.x1f(m,v,k,j,il) = rbuf[n].flux_reg(m,q);
+        mismatch.x1f(m,v,k,j,il) = rbuf[n].flux_reg(m,q);
       });
     } else if (n < 16) {
       Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember, nk*ni),
@@ -553,7 +555,7 @@ TaskStatus MeshBoundaryValuesCC::ApplyFluxRegistersCC(
         k += kl;
         i += il;
         const int q = i-il + ni*(k-kl + nk*v);
-        flux_scratch.x2f(m,v,k,jl,i) = rbuf[n].flux_reg(m,q);
+        mismatch.x2f(m,v,k,jl,i) = rbuf[n].flux_reg(m,q);
       });
     } else {
       Kokkos::parallel_for(Kokkos::TeamThreadRange<>(tmember, nj*ni),
@@ -563,7 +565,7 @@ TaskStatus MeshBoundaryValuesCC::ApplyFluxRegistersCC(
         j += jl;
         i += il;
         const int q = i-il + ni*(j-jl + nj*v);
-        flux_scratch.x3f(m,v,kl,j,i) = rbuf[n].flux_reg(m,q);
+        mismatch.x3f(m,v,kl,j,i) = rbuf[n].flux_reg(m,q);
       });
     }
     tmember.team_barrier();
@@ -580,9 +582,9 @@ TaskStatus MeshBoundaryValuesCC::ApplyFluxRegistersCC(
   const bool three_d = pmy_pack->pmesh->three_d;
   auto &mbsize = pmy_pack->pmb->mb_size;
   auto u = cons;
-  auto df1 = flux_scratch.x1f;
-  auto df2 = flux_scratch.x2f;
-  auto df3 = flux_scratch.x3f;
+  auto df1 = mismatch.x1f;
+  auto df2 = mismatch.x2f;
+  auto df3 = mismatch.x3f;
 
   par_for("apply_cc_flux_register", DevExeSpace(), 0, nmb-1, 0, nvar-1,
           ks, ke, js, je, is, ie,

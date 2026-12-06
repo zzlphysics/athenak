@@ -52,6 +52,7 @@ dynamic = true
 evolution  = dynamic
 integrator = rk2
 subcycling = level
+level_scratch = true
 cfl_number = 0.2
 nlim       = 6
 tlim       = 100.0
