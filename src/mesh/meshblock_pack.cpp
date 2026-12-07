@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "athena.hpp"
+#include "globals.hpp"
 #include "parameter_input.hpp"
 #include "mesh.hpp"
 #include "driver/driver.hpp"
@@ -32,6 +33,22 @@
 #include "particles/particles.hpp"
 #include "units/units.hpp"
 #include "meshblock_pack.hpp"
+
+namespace {
+// With a prescribed metric the evolution computes its sources directly. Only
+// explicit output requests consume the stored stress-energy tensor (including PDF Y).
+bool RequestsTmunu(ParameterInput *pin) {
+  for (const auto &block : pin->block) {
+    const auto &name = block.block_name;
+    if (name.compare(0, 6, "output") != 0) continue;
+    for (const char *key : {"variable", "variable_2"}) {
+      if (pin->DoesParameterExist(name, key) &&
+          pin->GetString(name, key).compare(0, 5, "tmunu") == 0) return true;
+    }
+  }
+  return false;
+}
+}  // namespace
 
 //----------------------------------------------------------------------------------------
 // MeshBlockPack constructor:
@@ -197,6 +214,18 @@ void MeshBlockPack::AddPhysics(ParameterInput *pin) {
   int nphysics = 0;
   TaskID none(0);
 
+  const bool dynamic = pin->DoesParameterExist("mesh_refinement", "dynamic_field_capacity")
+                    && pin->GetBoolean("mesh_refinement", "dynamic_field_capacity");
+  if (dynamic && (!pmesh->adaptive || !pin->DoesParameterExist("time", "subcycling") ||
+                  pin->GetString("time", "subcycling") != "level" ||
+                  !pin->DoesBlockExist("mhd") || !pin->DoesBlockExist("adm") ||
+                  pin->DoesBlockExist("z4c") ||
+                  !pin->GetOrAddBoolean("adm", "dynamic", false))) {
+    Kokkos::abort("dynamic_field_capacity requires adaptive level subcycling with "
+                  "prescribed dynamic ADM and MHD");
+  }
+  field_capacity = dynamic ? nmb_thispack : std::max(nmb_thispack, pmesh->nmb_maxperrank);
+
   // (1) Units.  Create first so that they can be used in other physics constructors
   // Default units are simply code units
   if (pin->DoesBlockExist("units")) {
@@ -316,7 +345,14 @@ void MeshBlockPack::AddPhysics(ParameterInput *pin) {
   if ((pin->DoesBlockExist("z4c") || pin->DoesBlockExist("adm")) &&
       (pin->DoesBlockExist("mhd")) ) {
     pdyngr = dyngr::BuildDynGRMHD(this, pin);
-    ptmunu = new Tmunu(this, pin);
+    if (!dynamic || RequestsTmunu(pin)) {
+      ptmunu = new Tmunu(this, pin);
+    }
+    if (dynamic && global_variable::my_rank == 0) {
+      std::cout << "Resident field rows on rank 0 = " << field_capacity
+                << " (limit " << pmesh->nmb_maxperrank << ", Tmunu "
+                << (ptmunu ? "allocated" : "omitted") << ")" << std::endl;
+    }
   }
 
   if (pz4c != nullptr || padm != nullptr) {
@@ -343,4 +379,68 @@ void MeshBlockPack::AddPhysics(ParameterInput *pin) {
   }
 
   return;
+}
+
+//----------------------------------------------------------------------------------------
+// Called only at a synchronized AMR boundary, after validation of the new partition
+// and before posting any migration traffic. Keep the high-water mark on coarsening.
+bool MeshBlockPack::EnsureFieldCapacity(int required) {
+  if (required <= field_capacity) return false;
+  const int limit = pmesh->nmb_maxperrank;
+  if (required > limit || !all_blocks_active || !pmhd || !pdyngr || !padm ||
+      !padm->is_dynamic || pz4c) {
+    Kokkos::abort("Invalid resident field growth at AMR synchronization");
+  }
+  // Round growth to small batches, without padding the initial mesh or crossing the cap.
+  constexpr int batch = 32;
+  const int extra = (batch - required % batch) % batch;
+  const int rows = required + std::min(extra, limit - required);
+  Kokkos::fence();
+  Kokkos::Timer timer;
+
+  // Prescribed ADM is regenerated on the entire new pack after migration. Drop its
+  // tensor slices first so resizing one field at a time fits in the released space.
+  padm->adm = adm::ADM::ADM_vars{};
+  padm->u_adm = DvceArray5D<Real>();
+  auto grow = [rows](auto &view) {
+    auto layout = view.layout();
+    layout.dimension[0] = rows;
+    Kokkos::resize(view, layout);
+  };
+  auto grow_faces = [&](DvceFaceFld4D<Real> &b) {
+    grow(b.x1f);
+    grow(b.x2f);
+    grow(b.x3f);
+  };
+  // Old fine and restricted rows are still donors for both local and remote blocks.
+  grow(pmhd->u0);
+  grow_faces(pmhd->b0);
+  grow(pmhd->coarse_u0);
+  grow_faces(pmhd->coarse_b0);
+  grow(pmhd->w0);
+  grow(pmhd->bcc0);
+  grow(pmhd->coarse_w0);
+  grow(pdyngr->temperature);
+  grow(pmhd->u1);
+  grow_faces(pmhd->b1);
+  if (pmhd->use_fofc) {
+    grow(pmhd->fofc);
+    if (pmhd->nscalars > 0) grow(pmhd->fofc_scal);
+    if (pmhd->fofc_spatial_telemetry) grow(pmhd->fofc_reason);
+  }
+  if (pmhd->wbcc_saved) {
+    grow(pmhd->wsaved);
+    grow(pmhd->bccsaved);
+  }
+  if (!level_scratch) pmhd->EnsureStageScratch(rows);
+  padm->AllocateFields(rows);
+  if (InitializeFieldRows) InitializeFieldRows(this, field_capacity, rows);
+  Kokkos::fence();
+  if (global_variable::my_rank == 0) {
+    std::cout << "Resident field growth on rank 0 = " << field_capacity << " -> " << rows
+              << " (required " << required << ", seconds " << timer.seconds() << ")"
+              << std::endl;
+  }
+  field_capacity = rows;
+  return true;
 }

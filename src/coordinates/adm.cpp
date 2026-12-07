@@ -31,8 +31,10 @@ ADM::ADM(MeshBlockPack *ppack, ParameterInput *pin):
     u_adm("u_adm",1,1,1,1,1),
     pmy_pack(ppack) {
   is_dynamic = pin->GetOrAddBoolean("adm" , "dynamic", false);
+  AllocateFields(ppack->field_capacity);
+}
 
-  int nmb = std::max((ppack->nmb_thispack), (ppack->pmesh->nmb_maxperrank));
+void ADM::AllocateFields(int nmb) {
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   int ncells1 = indcs.nx1 + 2*(indcs.ng);
   int ncells2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*(indcs.ng)) : 1;

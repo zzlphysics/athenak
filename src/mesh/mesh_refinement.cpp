@@ -496,6 +496,13 @@ void MeshRefinement::RedistAndRefineMeshBlocks(ParameterInput *pin, int nnew, in
     std::exit(EXIT_FAILURE);
   }
 
+  const bool grew_fields = pm->pmb_pack->EnsureFieldCapacity(
+      new_nmb_eachrank[global_variable::my_rank]);
+  if (grew_fields) {
+    // Density criteria keep shallow slices of the old primitive/conserved arrays.
+    pmrc->SetRefinementData(pm->pmb_pack, false, false);
+  }
+
   // UpdateMeshBlockTree function can refine/de-refine MBs to ensure resolution jump is
   // no more than 2x at boundaries, even if refine flag not set in these MBs.  So loop
   // over entire list of MBs on all ranks, reset refine_flag
@@ -576,7 +583,8 @@ void MeshRefinement::RedistAndRefineMeshBlocks(ParameterInput *pin, int nnew, in
   }
   if (pz4c != nullptr) {
     CopyCC(pz4c->u0);
-  } else if (padm != nullptr) {
+  } else if (padm != nullptr && !grew_fields) {
+    // On growth the prescribed metric is rebuilt in step 11, with no old ADM donors.
     CopyCC(padm->u_adm);
   }
   // Step 7.

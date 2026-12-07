@@ -41,7 +41,9 @@ nx3 = 16
 <mesh_refinement>
 refinement = adaptive
 num_levels = 10
-max_nmb_per_rank = 4608
+# Keep the partition limit separate from the high-water allocation for local fields.
+max_nmb_per_rank = 4096
+dynamic_field_capacity = true
 ncycle_check = 1
 refinement_interval = 1
 prolong_primitives = false

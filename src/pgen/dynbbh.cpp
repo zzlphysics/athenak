@@ -18,6 +18,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if MPI_PARALLEL_ENABLED
@@ -1090,6 +1091,26 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // trajectory.
   pmbp->padm->SetADMVariables(pmbp);
   if (pmbp->pcoord->coord_data.bh_excise) pmbp->pcoord->UpdateExcisionMasks();
+  if (bbh.initial_data == 0) {
+    // Fixed-capacity uniform runs seed all faces, including spare rows and ghost
+    // corners not touched by prolongation. Preserve those defaults on growth and
+    // initialize only spare rows on restart, leaving checkpoint data untouched.
+    pmbp->InitializeFieldRows = [](MeshBlockPack *pack, int first, int end) {
+      auto &b = pack->pmhd->b0;
+      const auto rows = std::make_pair(first, end);
+      auto fill = [&](auto &face, Real value) {
+        auto dst = Kokkos::subview(face, rows, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL);
+        Kokkos::deep_copy(DevExeSpace(), dst, value);
+      };
+      fill(b.x1f, bbh.b10);
+      fill(b.x2f, bbh.b20);
+      fill(b.x3f, bbh.b30);
+    };
+    const int first = restart ? pmbp->nmb_thispack : 0;
+    if (first < pmbp->field_capacity) {
+      pmbp->InitializeFieldRows(pmbp, first, pmbp->field_capacity);
+    }
+  }
   if (restart) return;
 
   auto &indcs = pmy_mesh_->mb_indcs;
@@ -1101,7 +1122,6 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   const int ke = indcs.ke;
   const int nmb = pmbp->nmb_thispack;
   auto &w0 = pmbp->pmhd->w0;
-  auto &b0 = pmbp->pmhd->b0;
   auto &bcc0 = pmbp->pmhd->bcc0;
   const int nscalars = pmbp->pmhd->nscalars;
   const BBHParameters parameters = bbh;
@@ -1119,9 +1139,6 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       bcc0(m, IBY, k, j, i) = parameters.b20;
       bcc0(m, IBZ, k, j, i) = parameters.b30;
     });
-    Kokkos::deep_copy(DevExeSpace(), b0.x1f, bbh.b10);
-    Kokkos::deep_copy(DevExeSpace(), b0.x2f, bbh.b20);
-    Kokkos::deep_copy(DevExeSpace(), b0.x3f, bbh.b30);
   } else {
     InitializeReferenceFMTorus(pmbp);
   }

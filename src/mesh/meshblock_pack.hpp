@@ -55,6 +55,11 @@ class MeshBlockPack {
   Mesh *pmesh;            // ptr to Mesh containing this MeshBlockPack
   int gids, gide;         // start/end of global IDs in this MeshBlockPack
   int nmb_thispack;       // number of MBs in this pack
+  // Resident field rows. The AMR partition limit remains Mesh::nmb_maxperrank.
+  int field_capacity = 0;
+  // Optional problem-specific defaults for newly allocated rows [first, end).
+  void (*InitializeFieldRows)(MeshBlockPack *, int first, int end) = nullptr;
+  bool EnsureFieldCapacity(int required);
 
   // Compact maps from an active-block index to the original rank-local MeshBlock index.
   // The first nmb_thispack entries are the identity map used by SetAllBlocksActive().

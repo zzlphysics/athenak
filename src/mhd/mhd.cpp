@@ -60,7 +60,7 @@ MHD::MHD(MeshBlockPack *ppack, ParameterInput *pin) :
     fofc("fofc",1,1,1,1),
     fofc_scal("fofc_scal",1,1,1,1,1) {
   // Total number of MeshBlocks on this rank to be used in array dimensioning
-  int nmb = std::max((ppack->nmb_thispack), (ppack->pmesh->nmb_maxperrank));
+  const int nmb = ppack->field_capacity;
 
   // (1) construct EOS object (no default)
   std::string eqn_of_state = pin->GetString("mhd","eos");
@@ -469,7 +469,7 @@ MHD::~MHD() {
 // SetSaveWBcc:  set flag to save primitives and cell-centered B field, e.g., for jcon
 
 void MHD::SetSaveWBcc() {
-  int nmb = std::max((pmy_pack->nmb_thispack), (pmy_pack->pmesh->nmb_maxperrank));
+  const int nmb = pmy_pack->field_capacity;
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   int ncells1 = indcs.nx1 + 2*(indcs.ng);
   int ncells2 = (indcs.nx2 > 1)? (indcs.nx2 + 2*(indcs.ng)) : 1;

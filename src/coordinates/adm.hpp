@@ -58,6 +58,7 @@ class ADM {
   bool is_dynamic;                                        // is the metric time dependent?
 
   void (*SetADMVariables)(MeshBlockPack *pm);
+  void AllocateFields(int nmb);
 
   static void SetADMVariablesToKerrSchild(MeshBlockPack *pm);
 
