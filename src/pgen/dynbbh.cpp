@@ -62,6 +62,8 @@ using binary_bh::Y2;
 using binary_bh::Z1;
 using binary_bh::Z2;
 
+constexpr int kMaxLookaheadSamples = 5;
+
 struct BBHParameters {
   int initial_data;
   int use_table;
@@ -92,6 +94,7 @@ struct BBHParameters {
   Real refinement_floor_radius;
   Real refinement_floor_center[3];
   int refinement_floor_level;
+  int refinement_lookahead_samples;
   Real history_inner_radius;
   Real trajectory_center_end_time;
   Real root_dt_max;
@@ -663,6 +666,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       pin->GetOrAddReal("problem", "refinement_floor_center3", 0.0);
   bbh.refinement_floor_level =
       pin->GetOrAddInteger("problem", "refinement_floor_level", 0);
+  bbh.refinement_lookahead_samples =
+      pin->GetOrAddInteger("problem", "refinement_lookahead_samples", 3);
+  if (bbh.refinement_lookahead_samples != 3 &&
+      bbh.refinement_lookahead_samples != kMaxLookaheadSamples) {
+    Fatal("<problem>/refinement_lookahead_samples must be 3 or 5");
+  }
   bbh.history_inner_radius = pin->GetOrAddReal(
       "problem", "history_inner_radius", 4.0*bbh.separation);
   bbh.root_dt_max = 0.0;
@@ -1039,7 +1048,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       for (std::size_t level=1; level<refinement_shell_radii.size(); ++level) {
         std::cout << " L" << level << "=" << refinement_shell_radii[level];
       }
-      std::cout << ", horizon factor=" << bbh.refinement_horizon_factor;
+      std::cout << ", horizon factor=" << bbh.refinement_horizon_factor
+                << ", lookahead samples=" << bbh.refinement_lookahead_samples;
       if (bbh.root_dt_max > 0.0) {
         std::cout << ", root-step lookahead cap=" << bbh.root_dt_max;
       }
@@ -2842,15 +2852,19 @@ void RefineTracker(MeshBlockPack *pmbp) {
   const Real trajectory_horizon = std::max(
       bbh.trajectory_center_end_time-pmesh->time, Real(0.0));
   const Real sample_horizon = std::min(lookahead, trajectory_horizon);
-  const Real sample_times[3] = {
-    pmesh->time, pmesh->time+static_cast<Real>(0.5)*sample_horizon,
-    pmesh->time+sample_horizon
-  };
-  std::array<std::array<Real, NTRAJ>, 3> states{};
-  for (int sample=0; sample<3; ++sample) {
-    FindTrajectory(sample_times[sample], states[sample].data());
+  // Include both endpoints, even when the trajectory truncates the lookahead.
+  // At light speed the nearest sample is at most half an interval away.
+  const int intervals = bbh.refinement_lookahead_samples - 1;
+  const Real padding = sample_horizon/(2*intervals);
+  // Resolve the two holes (or the single remnant) once per sample for all blocks.
+  std::array<TrackingTarget, 2*kMaxLookaheadSamples> targets;
+  int count = 0;
+  for (int sample=0; sample<=intervals; ++sample) {
+    const Real fraction = static_cast<Real>(sample)/intervals;
+    Real state[NTRAJ];
+    FindTrajectory(pmesh->time + fraction*sample_horizon, state);
+    count += BuildTrackingTargets(state, targets.data()+count);
   }
-  const Real padding = static_cast<Real>(0.25)*sample_horizon;
   for (int m = 0; m < nmb; ++m) {
     const RegionSize &block = size.h_view(m);
     const int level = pmbp->pmb->mb_lev.h_view(m);
@@ -2863,33 +2877,26 @@ void RefineTracker(MeshBlockPack *pmbp) {
     }
     if (level < pmesh->max_level) {
       const int child_physical_level = physical_level+1;
-      for (const auto &state : states) {
-        TrackingTarget targets[2];
-        const int count = BuildTrackingTargets(state.data(), targets);
-        for (int target=0; target<count; ++target) {
-          const Real radius =
-              TrackingShellRadius(targets[target], child_physical_level)+padding;
-          tracker_refine = tracker_refine ||
-              DistanceSquaredToBlock(targets[target].position[0],
-                                     targets[target].position[1],
-                                     targets[target].position[2], block) < SQR(radius);
-        }
+      for (int target=0; target<count && !tracker_refine; ++target) {
+        const Real radius =
+            TrackingShellRadius(targets[target], child_physical_level)+padding;
+        tracker_refine = DistanceSquaredToBlock(targets[target].position[0],
+                                               targets[target].position[1],
+                                               targets[target].position[2], block)
+                         < SQR(radius);
       }
     }
     bool tracker_derefine = level > pmesh->root_level;
     if (!tracker_refine && tracker_derefine) {
-      for (const auto &state : states) {
-        TrackingTarget targets[2];
-        const int count = BuildTrackingTargets(state.data(), targets);
-        for (int target=0; target<count; ++target) {
-          const Real keep_radius = bbh.refinement_hysteresis
-              *TrackingShellRadius(targets[target], physical_level)+padding;
-          if (DistanceSquaredToBlock(targets[target].position[0],
-                                     targets[target].position[1],
-                                     targets[target].position[2], block)
-              <= SQR(keep_radius)) {
-            tracker_derefine = false;
-          }
+      for (int target=0; target<count; ++target) {
+        const Real keep_radius = bbh.refinement_hysteresis
+            *TrackingShellRadius(targets[target], physical_level)+padding;
+        if (DistanceSquaredToBlock(targets[target].position[0],
+                                   targets[target].position[1],
+                                   targets[target].position[2], block)
+            <= SQR(keep_radius)) {
+          tracker_derefine = false;
+          break;
         }
       }
       if (physical_level <= bbh.refinement_floor_level

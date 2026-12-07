@@ -685,6 +685,18 @@ def shell_radii(problem: InputBlock, maximum_level: int) -> dict[int, float]:
     return result
 
 
+def tracking_window(
+    problem: InputBlock, start: float, horizon: float
+) -> tuple[list[float], float]:
+    """Use the same endpoint-inclusive times and light-speed bound as RefineTracker."""
+    count = optional_integer(problem, "refinement_lookahead_samples", 3)
+    if count not in (3, 5):
+        raise AuditError("<problem>/refinement_lookahead_samples must be 3 or 5")
+    intervals = count - 1
+    times = [start + (i / intervals) * horizon for i in range(count)]
+    return times, horizon / (2 * intervals)
+
+
 def required_parents_for_window(
     blocks: list[InputBlock],
     geometry: Geometry,
@@ -696,11 +708,11 @@ def required_parents_for_window(
     offset = real(problem, "trajectory_time_offset")
     factor = optional_real(problem, "refinement_horizon_factor", 1.25)
     radii = shell_radii(problem, geometry.max_physical_level)
-    padding = 0.25 * horizon
+    times, padding = tracking_window(problem, start_time, horizon)
     required = {
         level: set() for level in range(1, geometry.max_physical_level + 1)
     }
-    for simulation_time in (start_time, start_time + 0.5 * horizon, start_time + horizon):
+    for simulation_time in times:
         state = interpolate_state(trajectory, simulation_time + offset)
         for target in tracking_targets(state, problem):
             for child_level in range(1, geometry.max_physical_level + 1):
@@ -840,7 +852,9 @@ def audit(args: argparse.Namespace) -> tuple[dict[str, object], list[str]]:
 
     internal = modeled_tree.internal_locations()
     window_rows = []
+    problem = unique_block(blocks, "problem")
     for start in args.window_start:
+        times, padding = tracking_window(problem, start, args.window_horizon)
         required = required_parents_for_window(
             blocks, geometry, trajectory, start, args.window_horizon
         )
@@ -863,11 +877,8 @@ def audit(args: argparse.Namespace) -> tuple[dict[str, object], list[str]]:
         window_rows.append(
             {
                 "start_M": start,
-                "sample_times_M": [
-                    start,
-                    start + 0.5 * args.window_horizon,
-                    start + args.window_horizon,
-                ],
+                "sample_times_M": times,
+                "padding_M": padding,
                 "requested_parents": requested_by_level,
                 "missing_parents": missing_by_level,
                 "direct_refine_flags": sum(missing_by_level.values()),

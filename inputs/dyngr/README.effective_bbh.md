@@ -293,6 +293,22 @@ After the two terms become one canonical remnant, the guard follows its combined
 spin.  `refinement_floor_radius` and `refinement_floor_level` union a persistent central
 disk/cavity sphere with the moving-hole criterion.
 
+For `amr_condition=track`, set `<problem>/refinement_lookahead_samples` to 3
+(the default) or 5. Both modes include the endpoints of the reachable next root
+step. For a lookahead of duration H, the tracker adds half the interval between
+samples to each refinement and retention radius. Five samples over 4.8 M give
+times 0, 1.2, 2.4, 3.6 and 4.8 M relative to the current time and a 0.6 M
+margin. This setting only controls moving-mesh tracking. The metric continues
+to use the trajectory at each RK substage. Recheck the initial mesh with
+`scripts/audit_bbh_amr_preseed.py` when changing this setting or the root step.
+
+The four-rank benchmark `effective_bbh_4pn_128_five_sample.athinput` uses a
+128³ root grid on each axis from −1024 M to 1024 M, with a 31 M tracking
+radius at L6 (M/4 cells) and M/32 cells at L9. Supply the external table
+listed in its header. To audit the initial mesh produced by `athena -m`, use
+`--window-start 0 --ranks 4`. The first regrid at 4.8 M prepares the second
+window. This two-step timing input writes histories and event counts only.
+
 Adaptive refinement can add at most one level per root regrid.  A scientific run must
 therefore include `<refined_region...>` seeds at the initial hole positions and for the
 central floor so the torus and constrained-transport field are initialized on the final

@@ -24,12 +24,12 @@ TRANSVERSE_MAX = 3.0004
 TIMEOUT_SECONDS = 60
 
 
-def _write_capped_input(path: Path) -> None:
+def _write_capped_input(path: Path, cap: float = ROOT_DT_MAX) -> None:
     text = INPUT_FILE.read_text(encoding="utf-8")
     anchor = "subcycling = level\n"
     assert text.count(anchor) == 1
     path.write_text(
-        text.replace(anchor, f"{anchor}root_dt_max = {ROOT_DT_MAX:.17g}\n"),
+        text.replace(anchor, f"{anchor}root_dt_max = {cap:.17g}\n"),
         encoding="utf-8",
     )
 
@@ -211,11 +211,9 @@ def test_track_amr_lookahead_honors_enforced_root_dt_max(tmp_path):
     capped_time, capped_nmb, capped_created, _ = _terminal_contract(capped_log)
     assert math.isclose(capped_time, uncapped_time, rel_tol=0.0, abs_tol=1.0e-12)
 
-    # Both runs take the same physical root step.  Looking one reachable step through
-    # the checkpoint, the uncapped factor-two growth bound gives a 0.0005M half-sample
-    # padding, whereas the capped bound gives 0.00025M.  Deliberately offset root-block
-    # faces make this distinguish four parent blocks without relying on roundoff or
-    # evolved state.
+    # Both runs take the same clipped physical step. The uncapped lookahead retains
+    # the pre-clip growth reference, whereas the cap limits padding to 0.00025 M.
+    # Deliberately offset block faces distinguish four parent blocks.
     assert (uncapped_nmb, uncapped_created) == (134, 70)
     assert (capped_nmb, capped_created) == (106, 42)
     capped_mpi_time, capped_mpi_nmb, capped_mpi_created, _ = _terminal_contract(
@@ -229,6 +227,40 @@ def test_track_amr_lookahead_honors_enforced_root_dt_max(tmp_path):
     assert "root-step lookahead cap=0.001" in capped_log
     assert "root-step lookahead cap=0.001" in capped_mpi_log
     assert "Number of parallel ranks = 2" in capped_mpi_log
+
+
+def test_track_amr_five_samples_halve_the_padding(tmp_path):
+    """A stationary target isolates the half-interval bound from orbital motion."""
+    trajectory = tmp_path / "stationary.dat"
+    _write_stationary_table(trajectory)
+    options = (
+        "problem/trajectory_mode=table",
+        f"problem/trajectory_file={trajectory.resolve()}",
+    )
+    # Pin the reachable window explicitly. A segment tlim clips the completed
+    # step but does not limit AMR lookahead through the checkpoint boundary.
+    legacy_input = tmp_path / "legacy.athinput"
+    _write_capped_input(legacy_input, cap=2.0 * ROOT_DT_MAX)
+    legacy = _run(legacy_input, tmp_path / "legacy", ranks=1, overrides=options)
+    assert "lookahead samples=3" in legacy
+    assert _terminal_contract(legacy)[1:] == (134, 70, 0)
+    five_input = tmp_path / "five.athinput"
+    text = legacy_input.read_text(encoding="utf-8")
+    assert text.count("<problem>\n") == 1
+    five_input.write_text(
+        text.replace("<problem>\n", "<problem>\nrefinement_lookahead_samples = 5\n"),
+        encoding="utf-8",
+    )
+    for ranks in (1, 2):
+        log = _run(
+            five_input,
+            tmp_path / f"five_{ranks}",
+            ranks=ranks,
+            overrides=options,
+        )
+        assert "lookahead samples=5" in log
+        # Same 0.002 M window, but padding falls from 0.0005 to 0.00025 M.
+        assert _terminal_contract(log)[1:] == (106, 42, 0)
 
 
 def test_track_amr_checkpoint_tlim_does_not_change_future_topology(tmp_path):

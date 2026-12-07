@@ -173,6 +173,43 @@ def test_invalid_optional_problem_numbers_raise_audit_error() -> None:
         AUDITOR.required_floor_parents([invalid_integer], geometry)
 
 
+def test_tracking_window_preserves_legacy_times_and_halves_padding() -> None:
+    legacy = AUDITOR.InputBlock("problem", {})
+    five = AUDITOR.InputBlock("problem", {"refinement_lookahead_samples": "5"})
+    assert AUDITOR.tracking_window(legacy, 2.0, 4.0) == ([2.0, 4.0, 6.0], 1.0)
+    times, padding = AUDITOR.tracking_window(five, 4.8, 4.8)
+    assert times == pytest.approx([4.8, 6.0, 7.2, 8.4, 9.6])
+    assert padding == pytest.approx(0.6)
+    assert AUDITOR.tracking_window(five, 10.0, 0.0) == ([10.0] * 5, 0.0)
+    invalid = AUDITOR.InputBlock("problem", {"refinement_lookahead_samples": "4"})
+    with pytest.raises(AUDITOR.AuditError, match="must be 3 or 5"):
+        AUDITOR.tracking_window(invalid, 0.0, 4.8)
+
+
+def test_five_point_parents_include_both_quarter_step_excursions() -> None:
+    problem = AUDITOR.InputBlock(
+        "problem",
+        {
+            "trajectory_time_offset": "0",
+            "refinement_radius": "0.25",
+            "refinement_horizon_factor": "0.1",
+            "refinement_lookahead_samples": "5",
+        },
+    )
+    geometry = AUDITOR.Geometry((-4.0,) * 3, (4.0,) * 3, 8, 3, 1)
+    # One active target, zero endpoint velocities. The parent width is 1 M.
+    trajectory = [
+        (float(t), (x,) + (0.0,) * 17 + (0.5, 0.0))
+        for t, x in enumerate((0.0, 0.55, 0.0, -0.55, 0.0))
+    ]
+    parents = AUDITOR.required_parents_for_window(
+        [problem], geometry, trajectory, 0.0, 4.0
+    )[1]
+    assert (5, 4, 4) in parents  # x >= 1 at the first quarter
+    assert (2, 4, 4) in parents  # x <= -1 at the third quarter
+    assert (4, 5, 4) not in parents  # y >= 1 is outside the padded 0.75 M sphere
+
+
 def test_current_v100_input_has_the_audited_pure_model_topology() -> None:
     input_path = (
         ROOT / "inputs" / "dyngr" / "effective_bbh_4pn_v100_qualification.athinput"
