@@ -627,6 +627,8 @@ TaskStatus MHD::Prolongate(Driver *pdrive, int stage) {
       // continuous run and an otherwise identical restart diverge on their next step.
       pbval_u->HydroBCs(pmy_pack, pbval_u->u_in, coarse_u0, true);
       pbval_b->BFieldBCs(pmy_pack, pbval_b->b_in, coarse_b0, true);
+      auto coarse_bc = pmy_pack->pmesh->pgen->user_coarse_bcs_func;
+      if (coarse_bc != nullptr) coarse_bc(pmy_pack->pmesh);
     }
     if (pmy_pack->pmesh->pmr->prolong_prims) {
       pbval_u->ConsToPrimCoarseBndry(coarse_u0, coarse_b0, coarse_w0);

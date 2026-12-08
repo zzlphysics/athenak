@@ -67,6 +67,9 @@ constexpr int kMaxLookaheadSamples = 5;
 
 struct BBHParameters {
   int initial_data;
+  bool wind;
+  Real wind_gamma;
+  int wind_nmu;
   int use_table;
   Real separation;
   Real omega;
@@ -208,6 +211,7 @@ void AugmentBBHExcisionMasks(MeshBlockPack *pmbp);
 void RefineAlphaMin(MeshBlockPack *pmbp);
 void RefineTracker(MeshBlockPack *pmbp);
 void BBHHistory(HistoryData *pdata, Mesh *pm);
+void WindHistory(HistoryData *pdata, Mesh *pm);
 bool BBHOutputRegionCenter(const std::string &name, Real time, Real center[3]);
 void InitializeReferenceFMTorus(MeshBlockPack *pmbp);
 
@@ -226,6 +230,111 @@ KOKKOS_INLINE_FUNCTION
 void EvaluateMetric(const Real x, const Real y, const Real z, const Real state[NTRAJ],
                     const BBHParameters &parameters, Real gcov[4][4]) {
   binary_bh::ComputeMetric(x, y, z, state, parameters.metric, gcov);
+}
+
+// Uniform upstream primitives in the asymptotically flat frame. AthenaK stores
+// W v^i and sqrt(gamma) B^i. For transverse fields b^2 = B^2/W^2 at infinity.
+void ConfigureWind(ParameterInput *pin, Mesh *pm) {
+  if (bbh.use_table || bbh.chi1 != 0 || bbh.chi2 != 0 || !pm->three_d ||
+      pin->GetString("mhd", "dyn_eos") != "ideal") {
+    Fatal("BHL surface diagnostics require nonspinning circular 3D ideal GRMHD");
+  }
+  for (int f=0; f<6; ++f) {
+    const auto expected = (f == BoundaryFace::inner_x1)
+        ? BoundaryFlag::user : BoundaryFlag::outflow;
+    if (pm->mesh_bcs[f] != expected) {
+      Fatal("BHL requires ix1_bc=user and outflow on the other five faces");
+    }
+  }
+  const Real v = pin->GetReal("problem", "wind_speed");
+  const Real cs = pin->GetReal("problem", "wind_sound_speed");
+  const Real beta = pin->GetReal("problem", "wind_beta");
+  const Real gamma = pin->GetReal("mhd", "gamma");
+  if (!(v > 0 && v < 1 && cs > 0 && gamma > 1 && gamma <= 2 &&
+        cs*cs < gamma-1 && std::isfinite(beta) && beta > 0)) {
+    Fatal("invalid BHL wind speed, sound speed, beta or gamma");
+  }
+  bbh.wind_gamma = gamma;
+  const Real w = 1.0/std::sqrt(1.0-v*v);
+  bbh.pgas0 = bbh.rho0*cs*cs/(gamma*(1.0-cs*cs/(gamma-1.0)));
+  bbh.u10 = v*w;
+  bbh.u20 = bbh.u30 = bbh.b10 = bbh.b20 = 0.0;
+  bbh.b30 = w*std::sqrt(2.0*bbh.pgas0/beta);
+  bbh.wind_nmu = pin->GetOrAddInteger("problem", "wind_nmu", 128);
+  if (bbh.wind_nmu < 8 || bbh.wind_nmu > 1024 || bbh.wind_nmu%2 != 0) {
+    Fatal("wind_nmu must be even and between 8 and 1024");
+  }
+  if (global_variable::my_rank == 0) {
+    std::cout << "BHL +x inflow, +z field: rho=" << bbh.rho0 << " p=" << bbh.pgas0
+              << " Wv=" << bbh.u10 << " Bz=" << bbh.b30
+              << " surface samples/hole=" << 2*bbh.wind_nmu*bbh.wind_nmu << std::endl;
+  }
+}
+
+// MHD::ApplyPhysicalBCs operates on densitized conserved variables. The coarse
+// donor has no ADM array, so evaluate its metric at the coarse ghost centers.
+template<bool coarse>
+void WindBoundary(Mesh *pm) {
+  auto pack = pm->pmb_pack;
+  auto &idx = pm->mb_indcs;
+  auto &mhd = *pack->pmhd;
+  auto &u = coarse ? mhd.coarse_u0 : mhd.u0;
+  auto &b = coarse ? mhd.coarse_b0 : mhd.b0;
+  auto bc = pack->pmb->mb_bcs.d_view;
+  auto size = pack->pmb->mb_size.d_view;
+  auto &adm = pack->padm->adm;
+  const int nx = coarse ? idx.cnx1 : idx.nx1;
+  const int ny = coarse ? idx.cnx2 : idx.nx2;
+  const int nz = coarse ? idx.cnx3 : idx.nx3;
+  const int ng = idx.ng, nj = ny+2*ng, nk = nz+2*ng;
+  const int nvar = mhd.nmhd+mhd.nscalars;
+  const BBHParameters p = bbh;
+  Real state[NTRAJ];
+  FindTrajectory(bbh_metric_time, state);
+  par_for_active("bhl_inlet", DevExeSpace(), pack->active_lids.d_view,
+                 pack->active_offset, pack->nmb_active, 0, nk-1, 0, nj-1,
+  KOKKOS_LAMBDA(int m, int k, int j) {
+    if (bc(m,BoundaryFace::inner_x1) != BoundaryFlag::user) return;
+    // CT owns the normal face. Constant extrapolation of its value and uniform
+    // tangential ghost faces preserve the discrete divergence in the inlet.
+    const Real bx = b.x1f(m,k,j,ng);
+    for (int i=0; i<ng; ++i) {
+      b.x1f(m,k,j,i) = bx;
+      b.x2f(m,k,j,i) = 0;
+      b.x3f(m,k,j,i) = p.b30;
+      if (j == nj-1) b.x2f(m,k,j+1,i) = 0;
+      if (k == nk-1) b.x3f(m,k+1,j,i) = p.b30;
+      Real g[3][3];
+      if (coarse) {
+        const auto s = size(m);
+        Real gcov[4][4];
+        EvaluateMetric(CellCenterX(i-ng,nx,s.x1min,s.x1max),
+                       CellCenterX(j-ng,ny,s.x2min,s.x2max),
+                       CellCenterX(k-ng,nz,s.x3min,s.x3max), state, p, gcov);
+        for (int a=0; a<3; ++a) {
+          for (int c=0; c<3; ++c) g[a][c] = gcov[a+1][c+1];
+        }
+      } else {
+        for (int a=0; a<3; ++a) {
+          for (int c=0; c<3; ++c) g[a][c] = adm.g_dd(m,a,c,k,j,i);
+        }
+      }
+      const Real sg = sqrt(adm::SpatialDet(g[0][0],g[0][1],g[0][2],
+                                            g[1][1],g[1][2],g[2][2]));
+      const Real w2 = 1.0+g[0][0]*SQR(p.u10), w = sqrt(w2);
+      const Real vx = p.u10/w;
+      Real bd[3];
+      for (int a=0; a<3; ++a) bd[a] = (g[a][0]*bx+g[a][2]*p.b30)/sg;
+      const Real b2 = (bx*bd[0]+p.b30*bd[2])/sg, bv = vx*bd[0];
+      const Real hw = (p.rho0+p.pgas0*p.wind_gamma/(p.wind_gamma-1.0))*w2+b2;
+      u(m,IDN,k,j,i) = sg*p.rho0*w;
+      for (int a=0; a<3; ++a) {
+        u(m,IM1+a,k,j,i) = sg*(hw*vx*g[a][0]-bv*bd[a]);
+      }
+      u(m,IEN,k,j,i) = sg*(hw-p.pgas0-0.5*(bv*bv+b2/w2)-p.rho0*w);
+      for (int a=5; a<nvar; ++a) u(m,a,k,j,i) = 0;
+    }
+  });
 }
 
 // The r=constant Kerr surfaces are oblate spheroids contained by a Euclidean sphere of
@@ -630,7 +739,8 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   bbh.fd_step = pin->GetOrAddReal("problem", "metric_fd_step", default_fd_step);
   const std::string initial_data =
       pin->GetOrAddString("problem", "initial_data", "uniform");
-  if (initial_data == "uniform") {
+  bbh.wind = initial_data == "bhl";
+  if (initial_data == "uniform" || bbh.wind) {
     bbh.initial_data = 0;
   } else if (initial_data == "reference_fm_torus") {
     bbh.initial_data = 1;
@@ -649,6 +759,12 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   bbh.b10 = pin->GetOrAddReal("problem", "b1", 0.0);
   bbh.b20 = pin->GetOrAddReal("problem", "b2", 0.0);
   bbh.b30 = pin->GetOrAddReal("problem", "b3", 0.0);
+  if (bbh.wind) {
+    ConfigureWind(pin, pmy_mesh_);
+    user_bcs_func = WindBoundary<false>;
+    user_coarse_bcs_func = WindBoundary<true>;
+    user_hist_func = WindHistory;
+  }
   bbh.alpha_threshold = pin->GetOrAddReal("problem", "alpha_threshold", 0.6);
   bbh.refinement_radius = pin->GetOrAddReal("problem", "refinement_radius", 6.0);
   bbh.refinement_radius_ratio =
@@ -1063,7 +1179,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
                   << bbh.refinement_floor_center[1] << ","
                   << bbh.refinement_floor_center[2] << ")" << std::endl;
       }
-      if (user_hist) {
+      if (user_hist && bbh.wind) {
+        std::cout << "BBH history: moving component r_KS=2m surfaces" << std::endl;
+      } else if (user_hist) {
         std::cout << "BBH history: outside-excision global diagnostics, inner radius="
                   << bbh.history_inner_radius << std::endl;
       }
@@ -1894,6 +2012,10 @@ std::string CurrentTrajectoryRestartContract() {
              << ";theta1=" << bbh.theta1 << ";theta2=" << bbh.theta2
              << ";phi1=" << bbh.phi1 << ";phi2=" << bbh.phi2;
   }
+  if (bbh.wind) {
+    contract << ";wind-v1=" << bbh.rho0 << "," << bbh.pgas0 << "," << bbh.u10
+             << "," << bbh.b30 << "," << bbh.wind_gamma;
+  }
   return contract.str();
 }
 
@@ -2566,6 +2688,189 @@ void LoadTrackingTarget(const Real state[NTRAJ], const int hole,
     target.spin[direction] = state[spin_index[hole][direction]]*scale;
   }
   target.mass = state[(hole == 0) ? M1T : M2T]*scale;
+}
+
+// Integrate over r_KS = 2 m_i of each moving component. This is a diagnostic
+// surface in the prescribed metric, not a numerical apparent-horizon finder.
+// Use equal solid angles in the instantaneous rest frame. A single leaf owns
+// each point, with synchronized ghost zones supplying the interpolation stencil.
+void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out) {
+  const Real radius = 2*h.mass, omega = bbh.omega, gamma = bbh.wind_gamma;
+  const int nmu = bbh.wind_nmu, nphi = 2*nmu, nq = nmu*nphi;
+  const Real pi = std::acos(-1.0);
+  auto &sizes = pack->pmb->mb_size;
+  std::vector<int> ids;
+  for (int m=0; m<pack->nmb_thispack; ++m) {
+    const auto &s = sizes.h_view(m);
+    if (s.x1min <= h.position[0]+radius && s.x1max >= h.position[0]-radius &&
+        s.x2min <= h.position[1]+radius && s.x2max >= h.position[1]-radius &&
+        s.x3min <= h.position[2]+radius && s.x3max >= h.position[2]-radius) {
+      ids.push_back(m);
+    }
+  }
+  const int count = ids.size();
+  DvceArray1D<int> blocks("bhl_surface_owners", count);
+  auto host = Kokkos::create_mirror_view(blocks);
+  for (int i=0; i<count; ++i) host(i) = ids[i];
+  Kokkos::deep_copy(blocks, host);
+  const int ng = pack->pmesh->mb_indcs.ng;
+  auto size = sizes.d_view;
+  auto &w = pack->pmhd->w0;
+  auto &bcc = pack->pmhd->bcc0;
+  auto &adm = pack->padm->adm;
+  array_sum::GlobalSum integral;
+  Kokkos::parallel_reduce("bhl_surface", Kokkos::RangePolicy<>(DevExeSpace(),0,nq),
+  KOKKOS_LAMBDA(const int q, array_sum::GlobalSum &sums) {
+    const Real mu = 2.0*(q/nphi+0.5)/nmu-1.0;
+    const Real phi = 2*pi*(q%nphi+0.5)/nphi;
+    const Real st = sqrt(1-mu*mu);
+    const Real n[3] = {st*cos(phi), st*sin(phi), mu};
+    const Real *v = h.velocity;
+    const Real boost = 1.0/sqrt(1.0-SQR(v[0])-SQR(v[1]));
+    const Real nv = n[0]*v[0]+n[1]*v[1];
+    const Real acc[3] = {-SQR(omega)*h.position[0], -SQR(omega)*h.position[1], 0};
+    const Real na = n[0]*acc[0]+n[1]*acc[1];
+    Real x[3], dx[3], ds[3], nt = 0;
+    for (int a=0; a<3; ++a) {
+      dx[a] = radius*(n[a]-boost/(boost+1)*nv*v[a]);
+      x[a] = h.position[a]+dx[a];
+      ds[a] = 4*pi*radius*radius/(nq*boost)*(n[a]+SQR(boost)/(boost+1)*nv*v[a]);
+      // The contraction axis rotates even at constant orbital speed.
+      nt -= ds[a]*(v[a]-radius*boost/(boost+1)*(na*v[a]+nv*acc[a]));
+    }
+    int m = -1;
+    for (int c=0; c<count; ++c) {
+      const auto s = size(blocks(c));
+      if (s.x1min <= x[0] && x[0] < s.x1max && s.x2min <= x[1] && x[1] < s.x2max &&
+          s.x3min <= x[2] && x[2] < s.x3max) {
+        m = blocks(c);
+        break;
+      }
+    }
+    if (m < 0) return;
+    auto s = size(m);
+    const Real fx = (x[0]-s.x1min)/s.dx1-0.5;
+    const Real fy = (x[1]-s.x2min)/s.dx2-0.5;
+    const Real fz = (x[2]-s.x3min)/s.dx3-0.5;
+    const int ii = floor(fx), jj = floor(fy), kk = floor(fz);
+    Real rho=0, p=0, alpha=0, shift[3]={}, g[3][3]={}, u[3]={}, b[3]={};
+    for (int t=0; t<8; ++t) {
+      const int i = ng+ii+(t&1), j = ng+jj+((t>>1)&1), k = ng+kk+(t>>2);
+      const Real wt = ((t&1) ? fx-ii : 1-(fx-ii))*((t&2) ? fy-jj : 1-(fy-jj))
+                    *((t&4) ? fz-kk : 1-(fz-kk));
+      rho += wt*w(m,IDN,k,j,i);
+      p += wt*w(m,IPR,k,j,i);
+      alpha += wt*adm.alpha(m,k,j,i);
+      for (int a=0; a<3; ++a) {
+        shift[a] += wt*adm.beta_u(m,a,k,j,i);
+        u[a] += wt*w(m,IVX+a,k,j,i);
+        b[a] += wt*bcc(m,IBX+a,k,j,i);
+        for (int c=0; c<3; ++c) g[a][c] += wt*adm.g_dd(m,a,c,k,j,i);
+      }
+    }
+    const Real sg = sqrt(adm::SpatialDet(g[0][0],g[0][1],g[0][2],
+                                          g[1][1],g[1][2],g[2][2]));
+    Real ud[3]={}, bd[3]={}, w2=1, b2=0, bu=0, flux=0;
+    for (int a=0; a<3; ++a) {
+      for (int c=0; c<3; ++c) {
+        ud[a] += g[a][c]*u[c];
+        bd[a] += g[a][c]*b[c]/sg;
+      }
+      w2 += ud[a]*u[a];
+      b2 += bd[a]*b[a]/sg;
+      bu += bd[a]*u[a];
+      flux += b[a]*ds[a];
+    }
+    const Real lor = sqrt(w2), bsq = (b2+bu*bu)/w2;
+    Real ut = -alpha*lor, bt = -alpha*bu, un = nt*lor/alpha;
+    for (int a=0; a<3; ++a) {
+      bd[a] = (bd[a]+bu*ud[a])/lor;
+      ut += shift[a]*ud[a];
+      bt += shift[a]*bd[a];
+      un += ds[a]*(u[a]-shift[a]*lor/alpha);
+    }
+    // N_mu = (-v_surface . dS, dS). Contract full and EM stress tensors with N.
+    const Real bn = (flux/sg+bu*un)/lor, volume = alpha*sg;
+    const Real enthalpy = rho+gamma*p/(gamma-1);
+    const Real emt = bsq*un*ut-bn*bt+0.5*bsq*nt;
+    const Real uphi = dx[0]*ud[1]-dx[1]*ud[0];
+    const Real bphi = dx[0]*bd[1]-dx[1]*bd[0];
+    const Real nphi_z = dx[0]*ds[1]-dx[1]*ds[0];
+    sums.the_array[0] -= volume*rho*un;
+    sums.the_array[1] += 0.5*fabs(flux);
+    sums.the_array[2] += flux;
+    if (mu > 0) sums.the_array[3] += flux;
+    sums.the_array[4] -= volume*emt;
+    sums.the_array[5] += volume*(enthalpy*un*ut+p*nt+emt);
+    sums.the_array[6] -= volume*((enthalpy+bsq)*un*uphi-bn*bphi+(p+0.5*bsq)*nphi_z);
+    sums.the_array[7] += 1;
+  }, integral);
+  Real *data = integral.the_array;
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, data, 8, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  if (data[7] != nq) Fatal("incomplete BHL integration surface");
+  for (int i=0; i<7; ++i) {
+    if (!std::isfinite(data[i])) Fatal("nonfinite BHL surface integral");
+    out[i] = data[i];
+  }
+  // Individual flux in units of the component mass, with the Gaussian 4pi factor.
+  out[7] = data[0] == 0 ? 0 : sqrt(4*pi)*data[1]/(h.mass*sqrt(std::abs(data[0])));
+}
+
+void WindHistory(HistoryData *pdata, Mesh *pm) {
+  Real state[NTRAJ];
+  FindTrajectory(pm->time, state);
+  const char *names[] = {"mdot", "flux", "net", "north", "pem", "edot", "ldot", "phi"};
+  pdata->nhist = 20;
+  auto &out = pdata->hdata;
+  for (int h=0; h<2; ++h) {
+    TrackingTarget target;
+    LoadTrackingTarget(state, h, target);
+    WindSurface(pm->pmb_pack, target, out+8*h);
+    for (int j=0; j<8; ++j) pdata->label[8*h+j] = names[j]+std::to_string(h+1);
+  }
+  pdata->label[16] = "phase";
+  pdata->label[17] = "sep";
+  pdata->label[18] = "divB_max";
+  pdata->label[19] = "inlet_err";
+  out[16] = bbh.omega*(pm->time+bbh.time_offset);
+  out[17] = bbh.separation;
+  auto pack = pm->pmb_pack;
+  auto &b = pack->pmhd->b0;
+  auto &w = pack->pmhd->w0;
+  auto size = pack->pmb->mb_size.d_view;
+  auto bc = pack->pmb->mb_bcs.d_view;
+  const auto idx = pm->mb_indcs;
+  const int cells = idx.nx1*idx.nx2*idx.nx3;
+  const BBHParameters p = bbh;
+  Real divb, inlet;
+  Kokkos::parallel_reduce("bhl_checks", Kokkos::RangePolicy<>(DevExeSpace(),0,
+      cells*pack->nmb_thispack),
+  KOKKOS_LAMBDA(int n, Real &divmax, Real &err) {
+    int m = n/cells, i = idx.is+n%idx.nx1, j = idx.js+n/idx.nx1%idx.nx2;
+    int k = idx.ks+n/(idx.nx1*idx.nx2)%idx.nx3;
+    const Real div = (b.x1f(m,k,j,i+1)-b.x1f(m,k,j,i))/size(m).dx1
+                   + (b.x2f(m,k,j+1,i)-b.x2f(m,k,j,i))/size(m).dx2
+                   + (b.x3f(m,k+1,j,i)-b.x3f(m,k,j,i))/size(m).dx3;
+    divmax = fmax(divmax,fabs(div));
+    err = fmax(err,0.0);
+    if (i == idx.is && bc(m,BoundaryFace::inner_x1) == BoundaryFlag::user) {
+      for (int l=0; l<idx.is; ++l) {
+        err = fmax(err,fabs(w(m,IDN,k,j,l)/p.rho0-1));
+        err = fmax(err,fabs(w(m,IPR,k,j,l)/p.pgas0-1));
+        err = fmax(err,fabs(w(m,IVX,k,j,l)/p.u10-1));
+        err = fmax(err,fabs(b.x3f(m,k,j,l)/p.b30-1));
+      }
+    }
+  }, Kokkos::Max<Real>(divb), Kokkos::Max<Real>(inlet));
+  out[18] = divb;
+  out[19] = inlet;
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, out+18, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
+  // HistoryOutput performs a further MPI_SUM over all entries.
+  if (global_variable::my_rank != 0) std::fill_n(out, 20, Real(0));
+#endif
 }
 
 int BuildTrackingTargets(const Real state[NTRAJ], TrackingTarget targets[2]) {

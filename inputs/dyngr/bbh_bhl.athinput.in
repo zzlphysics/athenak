@@ -1,0 +1,157 @@
+<comment>
+problem = B2 magnetized wind, circular nonspinning binary, units G=c=M_total=1
+
+<job>
+basename = bhl_a@SEP@
+
+<mesh>
+nghost = 4
+nx1 = 128
+x1min = -1024
+x1max = 1024
+ix1_bc = user
+ox1_bc = outflow
+nx2 = 128
+x2min = -1024
+x2max = 1024
+ix2_bc = outflow
+ox2_bc = outflow
+nx3 = 128
+x3min = -1024
+x3max = 1024
+ix3_bc = outflow
+ox3_bc = outflow
+
+<meshblock>
+nx1 = 16
+nx2 = 16
+nx3 = 16
+
+<mesh_refinement>
+refinement = adaptive
+num_levels = @LEVELS@
+max_nmb_per_rank = 6144
+dynamic_field_capacity = true
+ncycle_check = 1
+refinement_interval = 1
+prolong_primitives = false
+
+<amr_criterion0>
+method = user
+
+@REGIONS@
+<time>
+evolution = dynamic
+integrator = rk2
+subcycling = level
+allow_legacy_subcycling_restart = false
+allow_legacy_ghost_event_counters = false
+cfl_number = 0.3
+root_dt_max = 4.80
+level_scratch = true
+sparse_buffers = true
+nlim = @STEPS@
+tlim = @TLIM@
+ndiag = 1
+
+<coord>
+minkowski = false
+excise = true
+excision_scheme = lapse
+excise_lapse = 0.25
+dexcise = 1.0e-10
+pexcise = 3.333333333333e-13
+
+<adm>
+dynamic = true
+
+<mhd>
+eos = ideal
+dyn_eos = ideal
+dyn_error = reset_floor
+gamma = 1.6666666666666667
+reconstruct = wenoz
+rsolver = hlle
+dfloor = 1.0e-10
+tfloor = 3.333333333333e-13
+dthreshold = 1.01
+dyn_scratch = 1
+fofc = true
+enforce_maximum = false
+c2perrs = 8
+max_bsq = 100.0
+
+<problem>
+pgen_name = dynbbh
+trajectory_mode = circular
+trajectory_time_offset = 0.0
+separation = @SEP@
+mass_ratio = 1.0
+chi1 = 0.0
+chi2 = 0.0
+theta1 = 0.0
+theta2 = 0.0
+phi1 = 0.0
+phi2 = 0.0
+metric_fd_step = 5.0000000000000002e-05
+mass_scale1 = 1.0
+mass_scale2 = 1.0
+spin_buffer1 = 0.05
+spin_buffer2 = 0.05
+singularity_floor = 1.0e-3
+amr_condition = track
+refinement_lookahead_samples = 5
+alpha_threshold = 0.6
+refinement_radius = 1.0
+refinement_radius_ratio = 2.0
+refinement_hysteresis = 1.1
+refinement_horizon_factor = 1.25
+@RADII@
+refinement_floor_radius = 64
+refinement_floor_level = 5
+refinement_floor_center1 = 0
+refinement_floor_center2 = 0
+refinement_floor_center3 = 0
+history_inner_radius = 64
+user_hist = true
+
+initial_data = bhl
+rho0 = 1
+wind_speed = 0.1
+wind_sound_speed = 0.05
+wind_beta = 100
+wind_nmu = 128
+
+<output1>
+file_type = hst
+data_format = %.17e
+dcycle = 1
+
+<output2>
+file_type = log
+write_zeros = true
+dcycle = 1
+
+<output3>
+file_type = bin
+variable = mhd_w_bcc
+id = xy
+slice_x3 = 0.0
+dcycle = @XY@
+
+<output4>
+file_type = bin
+variable = mhd_w_bcc
+id = xz
+slice_x2 = 0.0
+dcycle = @XZ@
+
+<output5>
+file_type = bin
+variable = mhd_w_bcc
+id = volume
+dcycle = @VOLUME@
+
+<output6>
+file_type = rst
+dcycle = @RST@

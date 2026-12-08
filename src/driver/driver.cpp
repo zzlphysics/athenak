@@ -408,7 +408,10 @@ void Driver::ValidateLevelSubcyclingConfiguration(ParameterInput *pin,
        pmbp->pmhd->psbox_u != nullptr || pmbp->pmhd->psbox_b != nullptr)) {
     violations.emplace_back("shearing-box and orbital-advection modules are not supported");
   }
-  if (pmesh->pgen != nullptr && (pmesh->pgen->user_srcs || pmesh->pgen->user_bcs)) {
+  // A registered pair of level-local fine and coarse callbacks can populate
+  // both the active state and its restricted prolongation donor.
+  if (pmesh->pgen != nullptr && (pmesh->pgen->user_srcs ||
+      (pmesh->pgen->user_bcs && pmesh->pgen->user_coarse_bcs_func == nullptr))) {
     violations.emplace_back("full-mesh user source terms and user boundaries are not supported");
   }
   for (const auto &input_block : pin->block) {
