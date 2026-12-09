@@ -101,7 +101,8 @@ class Driver {
   Real ComputeLevelSubcyclingTimeStep(Mesh *pmesh);
   int FinestOccupiedLevel(const Mesh *pmesh) const;
   void SetLevelSubcyclingTimeStep(Mesh *pmesh);
-  void AdvanceLevel(Mesh *pmesh, int level, int substep, Real time, Real dt);
+  void AdvanceLevel(Mesh *pmesh, ParameterInput *pin, Outputs *pout,
+                    int level, int substep, Real time, Real dt);
   void ExecuteLevelStage(Mesh *pmesh, int level, int substep, Real time, Real dt,
                          int stage);
   void PrepareFineLevelBoundaries(Mesh *pmesh, int coarse_level, int fine_level,

@@ -39,6 +39,7 @@
 //! comment text: 'NEW_OUTPUT_TYPES'.
 //========================================================================================
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,10 +62,11 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
   // loop over input block names.  Find those that start with "output", read parameters,
   // and add to linked list of BaseTypeOutputs.
 
+  int num_local_hst = 0;
   int num_hst=0, num_rst=0, num_log=0; // count # of hst,rst,log outputs
   for (auto it = pin->block.begin(); it != pin->block.end(); ++it) {
     if (it->block_name.compare(0, 6, "output") == 0) {
-      OutputParameters opar;  // define temporary OutputParameters struct
+      OutputParameters opar{};  // define temporary OutputParameters struct
 
       // extract integer number of output block.  Save name and number
       std::string outn = it->block_name.substr(6); // 6 because counting starts at 0!
@@ -287,6 +289,47 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
       opar.data_format = pin->GetOrAddString(opar.block_name, "data_format", "%12.5e");
       opar.data_format.insert(0, " "); // prepend with blank to separate columns
 
+      if (pin->DoesParameterExist(opar.block_name, "subcycle_level")) {
+        opar.subcycle_level = pin->GetInteger(opar.block_name, "subcycle_level");
+      }
+      if (pin->DoesParameterExist(opar.block_name, "uniform_level")) {
+        opar.uniform_level = pin->GetInteger(opar.block_name, "uniform_level");
+      }
+      const bool local_bin = opar.file_type == "bin" && opar.region_enabled &&
+          !opar.include_gzs && opar.gid < 0 && !opar.slice1 && !opar.slice2 &&
+          !opar.slice3 && !opar.region_slice_axis &&
+          (opar.variable == "mhd_w_bcc" || opar.variable == "mhd_bcc");
+      if (opar.subcycle_level < 0 || opar.subcycle_level > 30 ||
+          (opar.subcycle_level > 0 &&
+           (opar.dcycle != 1 || pin->GetString("time", "subcycling") != "level" ||
+            (!local_bin && (opar.file_type != "hst" ||
+                            pm->pgen->subcycle_hist_func == nullptr))))) {
+        std::cerr << "### FATAL ERROR: " << opar.block_name << " subcycle_level requires "
+                  << "level subcycling, dcycle=1 and a local history or primitive "
+                  << "3D binary region" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+      if (opar.uniform_level < -1 || opar.uniform_level > 30 ||
+          (opar.uniform_level >= 0 && (!local_bin ||
+           opar.variable != "mhd_w_bcc" || opar.region_center != "bbh_com" ||
+           opar.uniform_level < opar.subcycle_level))) {
+        std::cerr << "### FATAL ERROR: invalid uniform_level or 3D bbh_com region"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+
+      if (opar.file_type == "bin") {
+        for (const auto *other : pout_list) {
+          const auto &prev = other->out_params;
+          if (prev.file_type == "bin" && prev.file_id == opar.file_id &&
+              (prev.subcycle_level > 0 || opar.subcycle_level > 0)) {
+            std::cerr << "### FATAL ERROR: duplicate subcycle binary id "
+                      << opar.file_id << std::endl;
+            std::exit(EXIT_FAILURE);
+          }
+        }
+      }
+
       // Construct new BaseTypeOutput according to file format
       // NEW_OUTPUT_TYPES: Add block to construct new types here
       BaseTypeOutput *pnode;
@@ -296,7 +339,11 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
       } else if (opar.file_type.compare("hst") == 0) {
         pnode = new HistoryOutput(pin,pm,opar);
         pout_list.insert(pout_list.begin(),pnode);
-        num_hst++;
+        if (opar.subcycle_level > 0) {
+          ++num_local_hst;
+        } else {
+          ++num_hst;
+        }
       } else if (opar.file_type.compare("log") == 0) {
         pnode = new EventLogOutput(pin,pm,opar);
         pout_list.insert(pout_list.begin(),pnode);
@@ -365,11 +412,15 @@ Outputs::Outputs(ParameterInput *pin, Mesh *pm) {
             << "' in output block '" << opar.block_name << "'" << std::endl;
         exit(EXIT_FAILURE);
       }
+      if (opar.subcycle_level > 0) {
+        subcycle_list.push_back(pnode);
+        max_subcycle_level = std::max(max_subcycle_level, opar.subcycle_level);
+      }
     }
   }
 
   // check there were no more than one history, event log, or restart files requested
-  if (num_hst > 1 || num_rst > 1 || num_log > 1) {
+  if (num_hst > 1 || num_local_hst > 1 || num_rst > 1 || num_log > 1) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
               << "More than one history, event log, or restart output block found in "
               << "input file" << std::endl;

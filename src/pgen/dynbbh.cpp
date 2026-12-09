@@ -212,6 +212,7 @@ void RefineAlphaMin(MeshBlockPack *pmbp);
 void RefineTracker(MeshBlockPack *pmbp);
 void BBHHistory(HistoryData *pdata, Mesh *pm);
 void WindHistory(HistoryData *pdata, Mesh *pm);
+void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level);
 bool BBHOutputRegionCenter(const std::string &name, Real time, Real center[3]);
 void InitializeReferenceFMTorus(MeshBlockPack *pmbp);
 
@@ -764,6 +765,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
     user_bcs_func = WindBoundary<false>;
     user_coarse_bcs_func = WindBoundary<true>;
     user_hist_func = WindHistory;
+    subcycle_hist_func = WindLocalHistory;
   }
   bbh.alpha_threshold = pin->GetOrAddReal("problem", "alpha_threshold", 0.6);
   bbh.refinement_radius = pin->GetOrAddReal("problem", "refinement_radius", 6.0);
@@ -2694,20 +2696,38 @@ void LoadTrackingTarget(const Real state[NTRAJ], const int hole,
 // surface in the prescribed metric, not a numerical apparent-horizon finder.
 // Use equal solid angles in the instantaneous rest frame. A single leaf owns
 // each point, with synchronized ghost zones supplying the interpolation stencil.
-void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out) {
+void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_level) {
   const Real radius = 2*h.mass, omega = bbh.omega, gamma = bbh.wind_gamma;
   const int nmu = bbh.wind_nmu, nphi = 2*nmu, nq = nmu*nphi;
   const Real pi = std::acos(-1.0);
   auto &sizes = pack->pmb->mb_size;
   std::vector<int> ids;
+  int unsafe = 0;
+  // Bound the trilinear stencil by half a cell on the coarsest synchronized
+  // level. A coarser donor at this time would mix different physical epochs.
+  const auto &ms = pack->pmesh->mesh_size;
+  const Real halo = sync_level < 0 ? 0.0 : std::ldexp(
+      std::max({ms.dx1, ms.dx2, ms.dx3}), pack->pmesh->root_level-sync_level-1);
   for (int m=0; m<pack->nmb_thispack; ++m) {
     const auto &s = sizes.h_view(m);
+    if (pack->pmb->mb_lev.h_view(m) < sync_level &&
+        s.x1min <= h.position[0]+radius+halo && s.x1max >= h.position[0]-radius-halo &&
+        s.x2min <= h.position[1]+radius+halo && s.x2max >= h.position[1]-radius-halo &&
+        s.x3min <= h.position[2]+radius+halo && s.x3max >= h.position[2]-radius-halo) {
+      unsafe = 1;
+    }
     if (s.x1min <= h.position[0]+radius && s.x1max >= h.position[0]-radius &&
         s.x2min <= h.position[1]+radius && s.x2max >= h.position[1]-radius &&
         s.x3min <= h.position[2]+radius && s.x3max >= h.position[2]-radius) {
       ids.push_back(m);
     }
   }
+#if MPI_PARALLEL_ENABLED
+  if (sync_level >= 0) {
+    MPI_Allreduce(MPI_IN_PLACE, &unsafe, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  }
+#endif
+  if (unsafe) Fatal("unsynchronized BHL integration surface or interpolation halo");
   const int count = ids.size();
   DvceArray1D<int> blocks("bhl_surface_owners", count);
   auto host = Kokkos::create_mirror_view(blocks);
@@ -2818,24 +2838,32 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out) {
   out[7] = data[0] == 0 ? 0 : sqrt(4*pi)*data[1]/(h.mass*sqrt(std::abs(data[0])));
 }
 
-void WindHistory(HistoryData *pdata, Mesh *pm) {
+void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level) {
   Real state[NTRAJ];
   FindTrajectory(pm->time, state);
   const char *names[] = {"mdot", "flux", "net", "north", "pem", "edot", "ldot", "phi"};
-  pdata->nhist = 20;
+  pdata->nhist = 18;
   auto &out = pdata->hdata;
   for (int h=0; h<2; ++h) {
     TrackingTarget target;
     LoadTrackingTarget(state, h, target);
-    WindSurface(pm->pmb_pack, target, out+8*h);
+    WindSurface(pm->pmb_pack, target, out+8*h, sync_level);
     for (int j=0; j<8; ++j) pdata->label[8*h+j] = names[j]+std::to_string(h+1);
   }
   pdata->label[16] = "phase";
   pdata->label[17] = "sep";
-  pdata->label[18] = "divB_max";
-  pdata->label[19] = "inlet_err";
   out[16] = bbh.omega*(pm->time+bbh.time_offset);
   out[17] = bbh.separation;
+  // Surface integrals are already global. HistoryOutput will sum ranks once more.
+  if (global_variable::my_rank != 0) std::fill_n(out, 18, Real(0));
+}
+
+void WindHistory(HistoryData *pdata, Mesh *pm) {
+  WindLocalHistory(pdata, pm, -1);
+  pdata->nhist = 20;
+  pdata->label[18] = "divB_max";
+  pdata->label[19] = "inlet_err";
+  auto &out = pdata->hdata;
   auto pack = pm->pmb_pack;
   auto &b = pack->pmhd->b0;
   auto &w = pack->pmhd->w0;
@@ -2869,7 +2897,7 @@ void WindHistory(HistoryData *pdata, Mesh *pm) {
 #if MPI_PARALLEL_ENABLED
   MPI_Allreduce(MPI_IN_PLACE, out+18, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
   // HistoryOutput performs a further MPI_SUM over all entries.
-  if (global_variable::my_rank != 0) std::fill_n(out, 20, Real(0));
+  if (global_variable::my_rank != 0) std::fill_n(out+18, 2, Real(0));
 #endif
 }
 

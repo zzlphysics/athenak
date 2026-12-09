@@ -108,3 +108,67 @@ def test_bhl_mesh():
         text, total, updates = generate(a, 3)
         assert (total, updates) == (n, work)
         assert "@" not in text
+
+
+def test_bhl_substep_output(tmp_path):
+    """Refine, enable the overlay on a closed checkpoint and resume it again."""
+    from check_bbh_substep import check_run, snapshot
+    import numpy as np
+    import os
+
+    # A local serial build can run this test without an MPI launcher.
+    serial = os.environ.get("ATHENA_SERIAL_TEST_EXE")
+    launch = [serial] if serial else [shutil.which("mpirun") or "mpiexec", "-np", "2",
+                                     "./athena"]
+
+    def evolve(name, stop, rst=None, overlay="", fail=False, overrides=()):
+        d = tmp_path/name
+        d.mkdir()
+        cmd = [*launch, "-d", str(d), f"time/nlim={stop}", *overrides]
+        if rst:
+            cmd.extend(["-r", str(rst)])
+        if not rst or overlay:
+            inp = d/"input"
+            inp.write_text(overlay or smoke())
+            cmd.extend(["-i", str(inp)])
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=240, check=False)
+        (d/"run.log").write_text(res.stdout)
+        assert bool(res.returncode) == fail, res.stdout[-3000:]
+        return d
+
+    base = evolve("base", 4)
+    restarts = sorted((base/"rst").glob("*.rst"))
+    source = restarts[2]
+    overlay = (ROOT/"inputs/dyngr/bbh_bhl_substep.athinput").read_text()
+    overlay = overlay.replace("subcycle_level = 5", "subcycle_level = 2")
+    overlay = overlay.replace("subcycle_level = 3", "subcycle_level = 1")
+    overlay = overlay.replace("uniform_level = 6", "uniform_level = 1")
+    overlay = re.sub(r"(?m)^region_half_width([123]) = \d+", r"region_half_width\1 = 48",
+                     overlay).replace("dcycle = 4 ", "dcycle = 1 ")
+    full = evolve("full", 4, source, overlay)
+    result = check_run(full, 2, .6, .3, (2, 1, 1), 1)
+    assert [v["cells"] for v in result["means"]] == [32**3]*2
+    assert result["bh_rows"] == 8
+    checkpoints = sorted((full/"rst").glob("*.rst"))
+    assert compare_restart_payloads(restarts[-1], checkpoints[-1])["match"]
+    child = evolve("child", 4, checkpoints[0])
+    check_run(child, 1, .9, .3, (2, 1, 1), 1)
+    assert compare_restart_payloads(checkpoints[-1], next((child/"rst").glob("*.rst")))["match"]
+    np.testing.assert_array_equal(np.loadtxt(next((child).glob("*.bh.hst"))),
+                                  np.loadtxt(next(full.glob("*.bh.hst")))[4:])
+    for path in (child/"bin").glob("*.bin"):
+        # Counter continuity as well as equality of each substep field.
+        t, data = snapshot(path)
+        ref_t, ref = snapshot(full/"bin"/path.name)
+        assert t == ref_t and data.tobytes() == ref.tobytes()
+
+    for name, flags, message in [
+        ("badlevel", ("output10/subcycle_level=3",), "exceeds occupied depth"),
+        ("badregion", ("output13/region_half_width1=23",), "must align"),
+        ("stale", ("output14/subcycle_level=2",), "unsynchronized MeshBlock"),
+        ("duplicate", ("output12/id=bh1",), "duplicate subcycle binary id"),
+    ]:
+        text = overlay + ("subcycle_level = 1\n" if name == "stale" else "")
+        failed = evolve(name, 3, source, text, True, flags)
+        assert message in (failed/"run.log").read_text()

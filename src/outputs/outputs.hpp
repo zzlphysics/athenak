@@ -120,6 +120,11 @@ struct OutputParameters {
   int block_number;
   std::string block_name;
   Real last_time, dt;
+  // Emit 2^subcycle_level samples per root step. Interior samples are only
+  // valid on the synchronized subtree rooted at sync_level (logical level).
+  int subcycle_level = 0;
+  int sync_level = -1;
+  int uniform_level = -1;
   int dcycle;                 // enables outputs every 'dcycle'
   int file_number;
   std::string file_basename;
@@ -240,6 +245,8 @@ class BaseTypeOutput {
 
   // data
   OutputParameters out_params;   // params read from <output> block for this type
+  double write_seconds = 0.0;
+  std::uint64_t write_count = 0;
   DvceArray5D<Real> derived_var; // array to store output variables computed from u0/b0
 
   // function which computes derived output variables like vorticity and current density
@@ -407,6 +414,8 @@ class ParticleVTKOutput : public BaseTypeOutput {
 class MeshBinaryOutput : public BaseTypeOutput {
  public:
   MeshBinaryOutput(ParameterInput *pin, Mesh *pm, OutputParameters oparams);
+  void LoadOutputData(Mesh *pm) override;
+  std::vector<std::array<int, 4>> uniform_locations;
   void WriteOutputFile(Mesh *pm, ParameterInput *pin) override;
 };
 
@@ -523,6 +532,8 @@ class Outputs {
 
   // use vector of pointers to BaseTypeOutputs since it is an abstract base class
   std::vector<BaseTypeOutput*> pout_list;
+  std::vector<BaseTypeOutput*> subcycle_list;  // non-owning subset of pout_list
+  int max_subcycle_level = 0;
 };
 
 #endif // OUTPUTS_OUTPUTS_HPP_

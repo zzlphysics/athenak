@@ -7,6 +7,7 @@
 //  \brief writes history output data, volume-averaged quantities that are output
 //         frequently in time to trace their evolution.
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iomanip>
@@ -32,7 +33,7 @@ HistoryOutput::HistoryOutput(ParameterInput *pin, Mesh *pm, OutputParameters op)
   // cycle through physics modules and add HistoryData struct for each
   hist_data.clear();
 
-  if (pm->pgen->user_hist && op.user_hist_only) {
+  if (op.subcycle_level > 0 || (pm->pgen->user_hist && op.user_hist_only)) {
     hist_data.emplace_back(PhysicsModule::UserDefined);
   } else {
     if (pm->pmb_pack->phydro != nullptr) {
@@ -65,7 +66,11 @@ void HistoryOutput::LoadOutputData(Mesh *pm) {
     } else if (data.physics == PhysicsModule::SpaceTimeDynamics) {
       LoadZ4cHistoryData(&data, pm);
     } else if (data.physics == PhysicsModule::UserDefined) {
-      (pm->pgen->user_hist_func)(&data, pm);
+      if (out_params.subcycle_level > 0) {
+        pm->pgen->subcycle_hist_func(&data, pm, out_params.sync_level);
+      } else {
+        pm->pgen->user_hist_func(&data, pm);
+      }
     }
   }
 }
@@ -408,7 +413,7 @@ void HistoryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
         case PhysicsModule::SpaceTimeDynamics:
           fname.append(".z4c");
         case PhysicsModule::UserDefined:
-          fname.append(".user");
+          fname.append(out_params.subcycle_level > 0 ? ".bh" : ".user");
           break;
         default:
           break;
@@ -438,11 +443,16 @@ void HistoryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
 
       // write history variables
       std::fprintf(pfile, out_params.data_format.c_str(), pm->time);
-      std::fprintf(pfile, out_params.data_format.c_str(), pm->dt);
+      std::fprintf(pfile, out_params.data_format.c_str(),
+                   std::ldexp(pm->dt, -out_params.subcycle_level));
       for (int n=0; n<data.nhist; ++n)
         std::fprintf(pfile, out_params.data_format.c_str(), data.hdata[n]);
       std::fprintf(pfile,"\n"); // terminate line
-      std::fclose(pfile);
+      const bool failed = std::ferror(pfile) != 0;
+      if (std::fclose(pfile) != 0 || failed) {
+        std::cerr << "### FATAL ERROR: failed writing " << fname << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
     }
   } // End loop over hist_data vector
 

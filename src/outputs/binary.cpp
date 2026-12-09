@@ -31,6 +31,15 @@
 
 MeshBinaryOutput::MeshBinaryOutput(ParameterInput *pin, Mesh *pm, OutputParameters op) :
   BaseTypeOutput(pin, pm, op) {
+  if (op.uniform_level >= 0) {
+    if (op.single_file_per_rank || outvars.size() != 9 ||
+        outvars.back().label != "temperature" || outvars[4].label != "press") {
+      std::cerr << "### FATAL ERROR: uniform region requires single-file "
+                << "DynGRMHD primitive output without passive scalars" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    outvars.pop_back();  // eight independent primitive and magnetic fields
+  }
   // create directories for outputs
   // useful for mpiio-based outputs because on some supercomputers you may need to
   // set different stripe counts depending on whether mpiio is used in order to
@@ -62,14 +71,14 @@ void MeshBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   if (single_file_per_rank) {
     // Generate a directory and filename for each rank
     char rank_dir[20];
-    char number[7];
+    char number[16];
     std::snprintf(number, sizeof(number), ".%05d", out_params.file_number);
     std::snprintf(rank_dir, sizeof(rank_dir), "rank_%08d/", global_variable::my_rank);
     fname = std::string("bin/") + std::string(rank_dir) + out_params.file_basename
           + "." + out_params.file_id + number + ".bin";
   } else {
     // Existing behavior: single restart file
-    char number[7];
+    char number[16];
     std::snprintf(number, sizeof(number), ".%05d", out_params.file_number);
     fname = std::string("bin/") + out_params.file_basename
           + "." + out_params.file_id + number + ".bin";
@@ -145,13 +154,19 @@ void MeshBinaryOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   int nb_mbs = pm->nmb_eachrank[global_variable::my_rank];
 
   // allocate 1D vector of floats used to convert and output data
-  char *data = new char[nb_mbs*data_size];
+  char *data = new char[nout_mbs*data_size];
   float *single_data = new float[cells];
 
   // Loop over MeshBlocks
   for (int m=0; m<nout_mbs; ++m) {
     char *pdata=&(data[m*data_size]);
-    LogicalLocation loc = pm->lloc_eachmb[outmbs[m].mb_gid];
+    LogicalLocation loc;
+    if (out_params.uniform_level >= 0) {
+      const auto &v = uniform_locations[m];
+      loc = {v[0], v[1], v[2], v[3]};
+    } else {
+      loc = pm->lloc_eachmb[outmbs[m].mb_gid];
+    }
     int &ois = outmbs[m].ois;
     int &oie = outmbs[m].oie;
     int &ojs = outmbs[m].ojs;

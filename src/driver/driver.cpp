@@ -711,7 +711,8 @@ void Driver::SynchronizeLevelPair(Mesh *pmesh, int coarse_level, int fine_level,
 //! refreshed before its corrector; conservative flux and EMF registers are applied after
 //! the corrector.  Output, restart, and regridding occur only at the root sync point.
 
-void Driver::AdvanceLevel(Mesh *pmesh, int level, int substep, Real time, Real dt) {
+void Driver::AdvanceLevel(Mesh *pmesh, ParameterInput *pin, Outputs *pout,
+                          int level, int substep, Real time, Real dt) {
   MeshBlockPack *pmbp = pmesh->pmb_pack;
   pmbp->SetActiveLevel(level);
   const int fine_level = level + 1;
@@ -735,11 +736,11 @@ void Driver::AdvanceLevel(Mesh *pmesh, int level, int substep, Real time, Real d
 
     PrepareFineLevelBoundaries(pmesh, level, fine_level, first_fine_substep,
                                time, dt, 0.0);
-    AdvanceLevel(pmesh, fine_level, first_fine_substep, time, fine_dt);
+    AdvanceLevel(pmesh, pin, pout, fine_level, first_fine_substep, time, fine_dt);
 
     PrepareFineLevelBoundaries(pmesh, level, fine_level, first_fine_substep + 1,
                                time + fine_dt, dt, 0.5);
-    AdvanceLevel(pmesh, fine_level, first_fine_substep + 1, time + fine_dt, fine_dt);
+    AdvanceLevel(pmesh, pin, pout, fine_level, first_fine_substep + 1, time + fine_dt, fine_dt);
 
     // Restore the parent context before restriction/reflux and its RK2 corrector.
     pmbp->SetActiveLevel(level);
@@ -768,6 +769,27 @@ void Driver::AdvanceLevel(Mesh *pmesh, int level, int substep, Real time, Real d
     pmesh->dt = dt;
   }
   ExecuteTaskList(pmesh, "after_timeintegrator", 1);
+
+  // Each interior dyadic endpoint belongs to exactly one odd endpoint ordinal.
+  // Even endpoints must wait for the ancestor's corrector and reflux. The root
+  // endpoint still goes through the normal post-AMR writer, including restarts.
+  const int depth = level - pmesh->root_level;
+  if (depth > 0 && depth <= pout->max_subcycle_level && substep % 2 == 0) {
+    const Real saved_time = pmesh->time, saved_dt = pmesh->dt;
+    const Real fraction = std::ldexp(static_cast<Real>(substep + 1), -depth);
+    pmesh->time = level_subcycling.root_time + fraction*level_subcycling.root_dt;
+    pmesh->dt = level_subcycling.root_dt;
+    for (auto *out : pout->subcycle_list) {
+      auto &op = out->out_params;
+      if (op.subcycle_level < depth) continue;
+      op.sync_level = level;
+      op.advance_cadence = false;
+      out->LoadAndWriteOutput(pmesh, pin);
+      op.sync_level = -1;
+    }
+    pmesh->time = saved_time;
+    pmesh->dt = saved_dt;
+  }
 }
 
 //----------------------------------------------------------------------------------------
@@ -918,7 +940,12 @@ void Driver::Execute(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
         level_subcycling.root_level = pmesh->root_level;
         level_subcycling.root_time = root_time;
         level_subcycling.root_dt = root_dt;
-        AdvanceLevel(pmesh, pmesh->root_level, 0, root_time, root_dt);
+        if (pout->max_subcycle_level > finest_occupied_level_ - pmesh->root_level) {
+          std::cerr << "### FATAL ERROR: subcycle output exceeds occupied depth"
+                    << std::endl;
+          std::exit(EXIT_FAILURE);
+        }
+        AdvanceLevel(pmesh, pin, pout, pmesh->root_level, 0, root_time, root_dt);
         pmesh->pmb_pack->SetAllBlocksActive();
         ResetLevelSubcyclingContext();
         pmesh->time = root_time;
@@ -1255,6 +1282,15 @@ void Driver::Finalize(Mesh *pmesh, ParameterInput *pin, Outputs *pout) {
         }
         std::cout << " (this run segment)" << std::endl;
 #endif
+      }
+
+      if (!pout->subcycle_list.empty()) {
+        // Rank-zero wall time, including output staging, reductions and I/O.
+        for (const auto *out : pout->pout_list) {
+          std::cout << "Output timing " << out->out_params.block_name
+                    << " writes=" << out->write_count
+                    << " seconds=" << out->write_seconds << std::endl;
+        }
       }
 
       // Calculate and print the zone-cycles/cpu-second

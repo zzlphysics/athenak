@@ -58,6 +58,8 @@ class ProblemGenerator {
   UserSrctermFnPtr user_srcs_func=nullptr;
   UserRefinementFnPtr user_ref_func=nullptr;
   UserHistoryFnPtr user_hist_func=nullptr;
+  // Local history only. The callback must check coverage of its interpolation stencil.
+  void (*subcycle_hist_func)(HistoryData*, Mesh*, int sync_level) = nullptr;
   // Resolve a problem-defined, time-dependent center used by filtered mesh output.
   // Returning false rejects an unknown region name before any partial file is written.
   UserOutputRegionFnPtr user_output_region_func=nullptr;

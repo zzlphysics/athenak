@@ -738,8 +738,11 @@ BaseTypeOutput::BaseTypeOutput(ParameterInput *pin, Mesh *pm, OutputParameters o
 //! \brief Complete one output and release device-only derived-variable scratch.
 
 void BaseTypeOutput::LoadAndWriteOutput(Mesh *pm, ParameterInput *pin) {
+  Kokkos::Timer timer;
   LoadOutputData(pm);
   WriteOutputFile(pm, pin);
+  write_seconds += timer.seconds();
+  ++write_count;
 
   if (out_params.contains_derived) {
     // LoadOutputData implementations either copy derived fields into host output arrays
@@ -810,6 +813,7 @@ void BaseTypeOutput::LoadOutputData(Mesh *pm) {
   auto &indcs = pm->mb_indcs;
   auto &size  = pm->pmb_pack->pmb->mb_size;
   auto &gids  = pm->pmb_pack->gids;
+  int unsafe = 0;
   for (int m=0; m<(pm->pmb_pack->nmb_thispack); ++m) {
     // skip if MeshBlock ID is specified and not equal to this ID
     if (out_params.gid >= 0 && (m+gids) != out_params.gid) { continue; }
@@ -828,6 +832,7 @@ void BaseTypeOutput::LoadOutputData(Mesh *pm) {
           size.h_view(m).x3max > region_center[2]-out_params.region_half_width3 &&
           size.h_view(m).x3min < region_center[2]+out_params.region_half_width3;
       if (!(overlap1 && overlap2 && overlap3)) { continue; }
+      if (pm->pmb_pack->pmb->mb_lev.h_view(m) < out_params.sync_level) unsafe = 1;
     }
 
     int ois,oie,ojs,oje,oks,oke;
@@ -897,6 +902,16 @@ void BaseTypeOutput::LoadOutputData(Mesh *pm) {
   MPI_Allreduce(MPI_IN_PLACE, noutmbs.data(), global_variable::nranks,
                 MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 #endif
+#if MPI_PARALLEL_ENABLED
+  if (out_params.sync_level >= 0) {
+    MPI_Allreduce(MPI_IN_PLACE, &unsafe, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  }
+#endif
+  if (unsafe) {
+    std::cerr << "### FATAL ERROR: unsynchronized MeshBlock in "
+              << out_params.block_name << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
   if (out_params.region_enabled &&
       std::accumulate(noutmbs.begin(), noutmbs.end(), 0) == 0) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__

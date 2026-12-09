@@ -1,0 +1,51 @@
+# Optional output overlay for an L8/L9, a=25 M, 128^3 B2 restart.
+# Pass alongside -r using -i. For a fresh run append to the generated input.
+# Numbered separately from the pilot outputs. All times below assume dt_root=4.8 M.
+# Each subcycle_level=k writes 2^k samples per root step, including the endpoint.
+# A shortened root step shortens all sampling intervals by the same factor.
+
+<output10>
+file_type = hst
+data_format = %.17e
+dcycle = 1
+subcycle_level = 5      # 0.15 M, local .bh.hst only
+
+<output11>
+file_type = bin
+variable = mhd_w_bcc
+id = bh1
+region_center = bh1
+region_half_width = 2
+dcycle = 1
+subcycle_level = 1      # 2.4 M, native AMR
+
+<output12>
+file_type = bin
+variable = mhd_w_bcc
+id = bh2
+region_center = bh2
+region_half_width = 2
+dcycle = 1
+subcycle_level = 1
+
+<output13>
+file_type = bin
+variable = mhd_w_bcc
+id = center
+region_center = bbh_com
+region_half_width1 = 16
+region_half_width2 = 16
+region_half_width3 = 8
+uniform_level = 6       # M/4, 128 x 128 x 64, eight cell-centered averages
+dcycle = 1
+subcycle_level = 3      # 0.6 M
+
+<output14>
+file_type = bin
+variable = mhd_w_bcc
+id = center_amr
+region_center = bbh_com
+region_half_width1 = 24
+region_half_width2 = 24
+region_half_width3 = 12
+dcycle = 4              # 19.2 M, native AMR
