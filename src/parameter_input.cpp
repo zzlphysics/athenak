@@ -211,51 +211,49 @@ void ParameterInput::LoadFromStream(std::istream &is) {
 //! \fn  void ParameterInput::LoadFromFile(IOWrapper &input)
 //  \brief Read the parameters from an input or restart file.
 
-void ParameterInput::LoadFromFile(IOWrapper &input, bool single_file_per_rank) {
-  std::stringstream par;
-  constexpr int kBufSize = 4096;
-  char buf[kBufSize];
-  IOWrapperSizeT header = 0, ret, loc;
-
-  // search for <par_end> (reading from restart files) or EOF (reading from input file).
+void ParameterInput::LoadFromFile(IOWrapper &input, bool single_file_per_rank, bool restart) {
+  constexpr std::size_t kMaxHeader = 16*1024*1024;  // same bound as restart metadata tools
+  char buf[4096];
+  std::string header;
+  std::size_t line_start = 0;
+  bool found = false;
+  std::size_t count = 0;
   do {
     if (global_variable::my_rank == 0 || single_file_per_rank) {
-      ret = input.Read_bytes(buf, sizeof(char), kBufSize, single_file_per_rank);
+      count = input.Read_bytes(buf, sizeof(char), sizeof(buf), single_file_per_rank);
     }
 #if MPI_PARALLEL_ENABLED
-    // then broadcasts it
-  if (!single_file_per_rank) {
-    MPI_Bcast(&ret, sizeof(IOWrapperSizeT), MPI_BYTE, 0, MPI_COMM_WORLD);
-    if (ret == 0) {
-      break;
+    if (!single_file_per_rank) {
+      MPI_Bcast(&count, sizeof(count), MPI_BYTE, 0, MPI_COMM_WORLD);
+      MPI_Bcast(buf, static_cast<int>(count), MPI_BYTE, 0, MPI_COMM_WORLD);
     }
-    MPI_Bcast(buf, ret, MPI_BYTE, 0, MPI_COMM_WORLD);
-  }
 #endif
-    par.write(buf, ret); // add the buffer into the stream
-    header += ret;
-    std::string sbuf = par.str(); // create string for search
-    loc = sbuf.find("<par_end>", 0); // search from the top of the stream
-    if (loc != std::string::npos) { // found <par_end>
-      header = loc + 10; // store the header length
-      break;
+    auto pos = header.size();
+    header.append(buf, count);
+    // Scan new bytes just once. A delimiter can straddle two reads, and a
+    // comment mentioning the delimiter must not change the binary offset.
+    while ((pos = header.find('\n', pos)) != std::string::npos) {
+      const auto first = header.find_first_not_of(" \t", line_start);
+      if (first < pos && header.compare(first, 9, "<par_end>") == 0) {
+        header.resize(pos+1);
+        found = true;
+        break;
+      }
+      line_start = ++pos;
     }
-    if (header > kBufSize*10) {
-      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
-                << std::endl << "<par_end> is not found in the first 40KBytes."
-                << std::endl << "Probably the file is broken or the wrong file is "
-                << "specified" << std::endl;
+    if (header.size() > kMaxHeader) {
+      std::cerr << "### FATAL ERROR: parameter header exceeds 16 MiB" << std::endl;
       std::exit(EXIT_FAILURE);
     }
-  } while (ret == kBufSize); // till EOF (or par_end is found)
+  } while (!found && count == sizeof(buf));
 
-  // Now par contains the parameter inputs + some additional including <par_end>
-  // Read the stream and load the parameters
+  if (restart && !found) {
+    std::cerr << "### FATAL ERROR: missing <par_end> line in restart" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  std::istringstream par(header);
   LoadFromStream(par);
-  // Seek the file to the end of the header
-  input.Seek(header, single_file_per_rank);
-
-  return;
+  input.Seek(header.size(), single_file_per_rank);
 }
 
 //----------------------------------------------------------------------------------------

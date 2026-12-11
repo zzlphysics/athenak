@@ -139,7 +139,21 @@ def test_bhl_substep_output(tmp_path):
 
     base = evolve("base", 4)
     restarts = sorted((base/"rst").glob("*.rst"))
-    source = restarts[2]
+    # Production B2 headers exceed 40 KiB. Split the terminator across two
+    # chunks and include its spelling in a comment to check the binary seek.
+    source = tmp_path/"large-header.rst"
+    with restarts[2].open("rb") as src, source.open("wb") as dst:
+        for line in src:
+            if line == b"<par_end>\n":
+                break
+            dst.write(line)
+        else:
+            pytest.fail("source checkpoint lacks its parameter terminator")
+        dst.write(b"# marker in comment: <par_end>\n")
+        dst.write(b"#" + b" "*(65536+4096-6-dst.tell()) + b"\n")
+        assert dst.tell()%4096 == 4092
+        dst.write(b"<par_end>\n")
+        shutil.copyfileobj(src, dst)
     overlay = (ROOT/"inputs/dyngr/bbh_bhl_substep.athinput").read_text()
     overlay = overlay.replace("subcycle_level = 5", "subcycle_level = 2")
     overlay = overlay.replace("subcycle_level = 3", "subcycle_level = 1")
