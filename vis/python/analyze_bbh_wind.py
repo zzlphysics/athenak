@@ -67,7 +67,7 @@ def phase_table(path, bins=32, start=0.0):
 
 class Volume:
     """Memory-map leaf records, indexing them by their logical location."""
-    def __init__(self, path):
+    def __init__(self, path, *, eager=False):
         h = read_binary_header(path)
         self.header = h
         cfg = h.parameters
@@ -88,7 +88,12 @@ class Volume:
         length = path.stat().st_size-h.data_offset
         if not length or length % dtype.itemsize:
             raise ValueError("expected a complete uncoarsened 3D dump")
-        self.data = np.memmap(path, mode="r", offset=h.data_offset, dtype=dtype)
+        # On a network filesystem a sequential read can be much faster than
+        # faulting in the header page of every leaf separately.
+        if eager:
+            self.data = np.fromfile(path, dtype=dtype, offset=h.data_offset)
+        else:
+            self.data = np.memmap(path, mode="r", offset=h.data_offset, dtype=dtype)
         indices = self.data["indices"]
         if np.any(indices[:, 1::2]-indices[:, ::2]+1 != n):
             raise ValueError("sliced or ghost-zone dump")

@@ -1,5 +1,6 @@
 """B2 inlet, moving-surface flux normalization, growth and restart tests."""
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -47,13 +48,17 @@ dcycle = 1
 """
 
 
-def run(d, *options, restart=None, fail=False):
+def run(d, *options, restart=None, fail=False, text=None):
     d.mkdir()
     inp = d / "wind.athinput"
-    inp.write_text(smoke())
+    inp.write_text(text or smoke())
     source = ["-i", str(inp)] if restart is None else ["-r", str(restart)]
-    cmd = [shutil.which("mpirun") or "mpiexec", "-np", "2", "./athena",
-           *source, "-d", str(d), "time/nlim=3", *options]
+    if restart is not None and text:
+        source.extend(["-i", str(inp)])
+    serial = os.environ.get("ATHENA_SERIAL_TEST_EXE")
+    launch = [serial] if serial else [shutil.which("mpirun") or "mpiexec", "-np", "2",
+                                     "./athena"]
+    cmd = [*launch, *source, "-d", str(d), "time/nlim=3", *options]
     res = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          timeout=240, check=False)
     (d / "run.log").write_text(res.stdout)
@@ -108,13 +113,98 @@ def test_bhl_mesh():
         text, total, updates = generate(a, 3)
         assert (total, updates) == (n, work)
         assert "@" not in text
+    text, count, _ = generate(25, 2, 8, zero_field=True, transport=True)
+    assert count == 13952 and "wind_zero_field = true" in text and "wind_beta" not in text
+    assert text.count("<problem>") == 1 and "subcycle_level = 5" in text
+    with pytest.raises(ValueError):
+        generate(100, 2, transport=True)
+
+
+def test_bhl_geometry(tmp_path):
+    out = tmp_path/"geometry"
+    subprocess.run(["c++", "-std=c++17", "-O2", "-I", str(ROOT/"src"),
+                    str(Path(__file__).with_name("bhl_geometry.cpp")), "-o", str(out)],
+                   check=True)
+    subprocess.run([str(out)], check=True)
+
+
+@pytest.mark.parametrize("zero", [True, False])
+def test_bhl_transport(tmp_path, zero):
+    """AMR growth, H0, analytic uniform flux, restart continuity, no state change."""
+    import numpy as np
+    from check_bbh_transport import analyze, history
+    opts = ("wind_nmu = 32\nwind_transport = true\nwind_double_order = true\n"
+            "wind_zero_field = "+str(zero).lower())
+    text = smoke().replace("48.0", "192.0").replace("wind_nmu = 32", opts)
+    base, split, plain = [tmp_path/k for k in ("base", "split", "plain")]
+    log = run(base, text=text)
+    assert "Resident field growth" in log
+    rst = sorted((base/"rst").glob("*.rst"))
+    run(split, restart=rst[1])
+    run(plain, "problem/wind_transport=false", "problem/wind_double_order=false", text=text)
+    assert not list(plain.glob("*.bhl.tsv"))
+    for other in [plain, split]:
+        ref = sorted((other/"rst").glob("*.rst"))[-1]
+        result = compare_restart_payloads(rst[-1], ref)
+        assert result["match"], result
+    root = np.loadtxt(next(base.glob("*.user.hst")))
+    assert np.isfinite(root).all()
+    assert np.array_equal(root, np.loadtxt(next(plain.glob("*.user.hst"))))
+    for pattern in ["*.bhl.tsv", "*.wake.tsv"]:
+        def read(d):
+            return np.genfromtxt(next(d.glob(pattern)), names=True, dtype=None, encoding="utf-8")
+        a = read(base)
+        assert np.array_equal(a[a["cycle"] > 1], read(split))
+        for field in set(a.dtype.names)-{"kind"}:
+            assert np.isfinite(a[field]).all()
+        if "ct_max" in a.dtype.names:
+            assert np.all(a["volume"] == 128000)
+            assert np.all(a["ct_max"] == 0) == zero
+            continue
+        assert len(a) == 4*2*19
+        assert np.allclose(a["positive"]-a["negative"], a["mdot"])
+        assert np.all(a["shell_mass"] >= 0)
+        for h in [1, 2]:
+            mask = (a["hole"] == h) & (a["r"] == 1) & (a["nmu"] == 32)
+            assert np.allclose(a["mdot"][mask], root[:, 2+8*(h-1)])
+        sphere = a[(a["cycle"] == 0) & (a["kind"] == "sphere")]
+        expected = np.pi*sphere["r"]**2*np.where(sphere["hole"] == 0, 1., np.sqrt(.99))
+        p = .05**2/((5/3)*(1-.05**2/(2/3)))
+        expected *= 0 if zero else np.sqrt(2*p/(100*.99))
+        assert np.allclose(sphere["flux"], expected)
+        assert np.allclose(sphere["north"], expected)
+        assert np.allclose(sphere["net"], 0, atol=1.e-11)
+        plane = a[(a["cycle"] == 0) & (a["kind"] == "plane")]
+        assert np.all(plane["mdot"] > 0) and np.allclose(plane["area"], 1600)
+        if zero:
+            for name in ["flux", "net", "north", "pb", "pem", "em_n", "em_y"]:
+                assert np.all(a[name] == 0)
+            assert np.all(root[:, [3,4,5,6,9,11,12,13,14,17,20]] == 0)
+    change = "problem/wind_zero_field="+str(not zero).lower()
+    assert "restart contract" in run(tmp_path/"changed", change, restart=rst[1], fail=True)
+    report = analyze([base], zero, tmp_path/"budget.csv")
+    assert report["frames"] == 4 and report["windows"] == {}
+    assert len(report["budget"]) == 14 and report["nmu"] == [32, 64]
+    # The smoke mesh starts at L0. Turn on L1 samples after the first regrid.
+    high = tmp_path/"high"
+    overlay = (ROOT/"inputs/dyngr/bbh_bhl_transport.athinput").read_text()
+    overlay = "<output10>"+overlay.split("<output10>")[1].replace("level = 5", "level = 1")
+    run(high, text=overlay, restart=rst[1])
+    _, _, sub, inner = history([high], zero, samples_per_root=2)
+    assert sub.shape == (4, 20) and inner.shape == (4, 6)
+    assert compare_restart_payloads(rst[-1], sorted((high/"rst").glob("*.rst"))[-1])["match"]
+    with pytest.raises(ValueError, match="duplicate root"):
+        analyze([base, split], zero)
+    path = next(split.glob("*.bhl.tsv"))
+    path.write_text("\n".join(path.read_text().splitlines()[:-1]))
+    with pytest.raises(ValueError, match="missing surface"):
+        analyze([split], zero)
 
 
 def test_bhl_substep_output(tmp_path):
     """Refine, enable the overlay on a closed checkpoint and resume it again."""
     from check_bbh_substep import check_run, snapshot
     import numpy as np
-    import os
 
     # A local serial build can run this test without an MPI launcher.
     serial = os.environ.get("ATHENA_SERIAL_TEST_EXE")

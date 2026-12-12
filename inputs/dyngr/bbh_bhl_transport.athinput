@@ -1,0 +1,12 @@
+# Overlay for the a=25 M pilot. Use -r checkpoint -i this_file, or append
+# to a fresh wind input. For H0 set wind_zero_field=true BEFORE initialization.
+# The root hst block in the parent must be enabled with dcycle=1.
+<problem>
+wind_transport = true
+wind_double_order = false  # enable for angular convergence checks
+
+<output10>
+file_type = hst
+data_format = %.17e
+dcycle = 1
+subcycle_level = 5

@@ -159,3 +159,141 @@ attributing changes to reconnection. The equatorial compression, curl and
 in-plane coherence length are coordinate proxies. The sparse 3D cadence
 cannot resolve short-lived reconnection events. Use the history for phase
 timing and rerun selected windows with faster output when needed.
+
+## Matching B2 and H0 at a = 25 M
+
+Use the same DynGRMHD binary for both initial states. The optional
+`problem/wind_zero_field = true` sets the initial field and the fine and coarse
+inlet fields to zero. It ignores `wind_beta`. The gas pressure, density, velocity
+and orbital motion are unchanged. The restart contract includes the actual
+field. Start H0 from its initial data. Changing a B2 checkpoint to H0 is
+rejected. For H0 the inlet field error is absolute and each root history checks
+all six CT faces of every active cell for exact zero.
+
+```sh
+python3 scripts/generate_bbh_wind.py --separation 25 --finest 8 --steps 4 --transport b2.in
+python3 scripts/generate_bbh_wind.py --separation 25 --finest 8 --steps 4 --transport --zero-field h0.in
+```
+
+The generated examples retain the generator's normal numbered output blocks.
+To continue the original pilot with its existing eight field/history blocks
+and ninth restart block, use the overlay on the first restart. It sets
+`wind_transport=true` and adds the L5 histories, without extra volume output. Retain
+`output1/dcycle=1`. Use a separate directory per segment. The following are
+arguments for the solver launched through the site's normal MPI wrapper.
+
+```sh
+-r /path/to/bhl_a25.00005.rst -i inputs/dyngr/bbh_bhl_transport.athinput -d /path/to/new_segment time/nlim=804 time/tlim=4608
+```
+
+For a short quadrature check add `problem/wind_double_order=true`. This
+repeats *all* surfaces at twice the linear quadrature resolution at each root
+sample. The AMR hierarchy stays fixed between these two measurements.
+The default is one order. The overlay shares output10 with the other
+substep example, so combine the desired output blocks only once.
+
+## Synchronized transport data
+
+The three TSV files use one header each. The two root tables include the
+cycle, physical time in total mass units, and unwrapped phase from +x. Sampling follows the
+root history after regridding. The separate `.bh.hst` measures the two inner
+surfaces at every L5 endpoint (32 per root step).
+
+| File | Contents at each synchronized time |
+|---|---|
+| `*.bhl.tsv` | For each order, seven comoving spheres per hole at 1, 1.25, 1.5, 2, 4, 8 and 10 M, two fixed barycentric spheres at 32 and 64 M, and planes x = 80, 120, 160 M with y and z in [−20,20] M |
+| `*.inner.tsv` | Six rows per L5 time, one per hole and exterior radius 1.25, 1.5, 2 M, sampled at the base angular order. Includes every root endpoint. |
+| `*.wake.tsv` | Maximum absolute densitized CT face field on the whole active mesh, covered coordinate volume and cell-volume-weighted moments in 80 ≤ x ≤ 160 M, −20 ≤ y,z ≤ 20 M |
+
+* In the surface file `r` is the rest-frame radius or the plane's x coordinate.
+  Spheres use `nmu` by `2*nmu` equal solid-angle samples. Planes use
+  `nmu` by `nmu` midpoint samples. `nq` must equal the expected number.
+  Each point belongs to one half-open leaf. Interpolation uses its synchronized
+  ghost cells. `area` is coordinate area.
+* The directed element is N = (−v_surface · dS, dS). The moving ellipsoid
+  includes the rotation of the Lorentz contraction axis. On a sphere
+  `mdot` = −∫α√γ ρ u^μ N_μ. On a plane the positive direction is +x.
+  `positive` and `negative` are both nonnegative, and their difference
+  equals `mdot`. Negative plane flow only measures gas crossing toward −x.
+* The flux, net, north, pem, edot and ldot conventions follow the history
+  table with dS outward or +x, north denoting z > 0. On a plane use half
+  the unsigned magnetic flux for consistency with spheres. `em_n` and
+  `em_y` integrate α√γ N_μ T_EM^μ_j projected along the coordinate unit
+  normal and +y. They measure momentum transport through a chosen surface.
+  A net force on the binary would require other terms.
+* Surface `pb` = b²/2, `lnK` = ln(p) − Γ ln(ρ), and `rho` are coordinate
+  area means. Suffixes `_y` and `_z` denote signed half differences integrated
+  with sign(y) or sign(z) and divided by the full area or volume. These moments
+  apply only to planes and the wake box. Divide by the unsigned
+  mean to obtain (plus − minus)/(plus + minus) only for nonzero denominators.
+  In the wake file `y_pb` is the first moment ⟨y b²/2⟩.
+* For spheres `mask_weight` is the area mean of the interpolation weights
+  assigned to cells in `excision_floor`. `mask_area` is the area fraction
+  with any positive weight there. The `buffer_*` columns give the corresponding
+  numbers for `excision_flux`, the low-order flux buffer. These columns are zero
+  placeholders for planes. The 1 M legacy series samples the geometric excision
+  boundary. Report its mask fractions with the flux. An angular convergence
+  check cannot remove interpolation bias at that boundary.
+* `shell_mass` is the rest mass between the current sphere and the previous
+  smaller one. The 32 M row excludes both moving 10 M interiors. The 64 M
+  row excludes the 32 M interior. The 1 M and plane rows use zero as a
+  placeholder. Each active leaf cell contributes its conserved D = √γ ρ W
+  times its intersected coordinate volume. Cut cells use 8 × 8 midpoint
+  samples in x,y and exact clipping of each z column. Wake cells use exact
+  box overlap. No covered parent or ghost cell contributes to a volume.
+
+## Acceptance and phase analysis
+
+```sh
+python3 scripts/check_bbh_transport.py B2_segment1 B2_segment2 --intervals budget.csv > b2.json
+python3 scripts/check_bbh_transport.py H0_segment1 H0_segment2 --zero-field > h0.json
+python3 scripts/check_bbh_transport.py B2_segment1 B2_segment2 --compare-h0 H0_segment1 H0_segment2 > pair.json
+python3 vis/python/check_bbh_wind_volumes.py --eager --output archived.csv /path/to/bin/bhl_a25.volume.*.bin
+python3 vis/python/check_bbh_wind_volumes.py --eager --inner-only --output exterior.csv /path/to/bin/bhl_a25.volume.*.bin
+```
+
+The checker expects consecutive root cycles, the +0.008 orbit with zero
+phase offset, and the same sampling orders in each submitted segment. It
+checks shapes, ownership counts, timestamps, the inherited component history
+and, when present, the L5 history. It rejects overlapping restarts. Use the
+old pilot as a separate reference. The independent archive calculation
+reconstructs the analytic metric on the surface from the circular orbit,
+interpolates float32 values using neighboring active leaves where needed,
+and reads at most one complete snapshot into memory with `--eager`.
+
+For each shell the CSV gives dM/dt, F_outer − ΣF_inner, their signed
+difference, and the mean gross crossing rate of the two boundaries.
+Actual output timestamps enter the trapezoidal integral. The four innermost surfaces per hole
+use the full L5 series if available. The first budget interval requires
+two root samples. The residual includes finite-volume transport and
+regridding errors, floors or other state adjustments, surface interpolation,
+cut-cell approximation and finite time sampling. Event counts in the log
+do not give a signed injected mass. Keep those effects in the residual.
+
+A and B cover [5P,9P) and [9P,13P) with P = 2π/0.008. Partial windows
+are omitted. Fit a constant, linear drift, cosine and sine at Ω and 2Ω.
+For C = cosine coefficient + i sine coefficient, report the individual
+coefficients, |ΣC|/Σ|C|, the peak modulo the harmonic period and
+S168 = Re[ΣC₂ exp(−2i × 168°)] / mean total accretion. Compare B2 − H0
+only on matching windows. Inspect the per-orbit phases, the higher-harmonic
+and L8 grid fits, and the 2Ω residual relative to mean 2 M inflow.
+The comparison uses 2 M as the independently sampled exterior reference.
+Retain the legacy 1 M result and check agreement between 1.25, 1.5 and 2 M.
+If the 2 M surface overlaps either mask, `unmasked_2M` is false and the
+checker withholds the windows. The paired comparison also retains the
+projection difference at each available radius. The sum of exterior shell residuals runs from
+2 M to 64 M. Inner shells have their own residuals.
+A positive lag in the residual curves means the listed quantity leads
+the 2 M inflow. The code uses raw magnetic flux for this test.
+A maximum in a lag scan is exploratory. Assess persistence on an independent
+window and repeat a matched phase interval at another spatial resolution
+before interpreting a magnetic effect.
+
+For a local regression build set `ATHENA_SERIAL_TEST_EXE` to the absolute
+path of a serial dynbbh executable. Run the two transport suites and the
+existing wind postprocessor tests from the repository root.
+
+```sh
+python3 -m pytest -q tst/test_suite/dyngrmhd/test_dyngrmhd_bhl_mpicpu.py \
+    tst/test_suite/dyngrmhd/test_bbh_wind_transport.py tst/test_suite/test_bbh_wind_analysis.py
+```

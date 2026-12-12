@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a complete B2 circular wind input with a pre-refined initial mesh."""
+"""Generate a pre-refined circular B2 or zero-field H0 wind input."""
 import argparse
 from itertools import product
 import math
@@ -30,9 +30,11 @@ def boxes(points):
         yield lo, hi
 
 
-def generate(separation, steps, finest=9, checkpoints=True):
+def generate(separation, steps, finest=9, checkpoints=True, zero_field=False, transport=False):
     if separation not in (25, 100) or finest not in (8, 9) or steps < 1:
         raise ValueError("use a=25 or 100, L8 or L9 and positive steps")
+    if transport and separation != 25:
+        raise ValueError("transport surfaces require a=25")
     stride = 1 if separation == 25 else 4
     params = dict(SEP=separation, STEPS=steps, TLIM=f"{steps * ROOT_DT:.10f}",
                   LEVELS=finest + 1, XY=4*stride, XZ=8*stride, VOLUME=40*stride,
@@ -40,6 +42,15 @@ def generate(separation, steps, finest=9, checkpoints=True):
                   RADII="\n".join(f"refinement_radius_level_{i} = {r}"
                                   for i, r in enumerate(RADII[:finest], 1)))
     text = TEMPLATE.read_text()
+    if zero_field:
+        text = text.replace("B2 magnetized", "H0 zero-field")
+        text = text.replace("basename = bhl_a", "basename = h0_a")
+        text = text.replace("wind_beta = 100", "wind_zero_field = true")
+    if transport:
+        overlay = TEMPLATE.with_name("bbh_bhl_transport.athinput").read_text()
+        options, history = overlay.split("<problem>")[1].split("<output10>")
+        text = text.replace("<output1>", options.strip() + "\n\n<output1>")
+        text += "\n<output10>" + history
     for key, value in params.items():
         text = text.replace(f"@{key}@", str(value))
     with tempfile.TemporaryDirectory() as tmp:
@@ -87,8 +98,11 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--finest", type=int, choices=(8, 9), default=9)
     parser.add_argument("--no-checkpoints", action="store_true")
+    parser.add_argument("--zero-field", action="store_true", help="initialize H0 with B=0")
+    parser.add_argument("--transport", action="store_true",
+                        help="add synchronized transport and L5 component histories")
     args = parser.parse_args()
     text, count, work = generate(args.separation, args.steps, args.finest,
-                                 not args.no_checkpoints)
+                                 not args.no_checkpoints, args.zero_field, args.transport)
     args.output.write_text(text)
     print(f"{args.output}  blocks={count}  first-step block updates={work}")

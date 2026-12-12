@@ -38,6 +38,7 @@
 #include "mhd/mhd.hpp"
 #include "outputs/outputs.hpp"
 #include "parameter_input.hpp"
+#include "pgen/bhl_transport.hpp"
 
 namespace {
 
@@ -233,6 +234,15 @@ void EvaluateMetric(const Real x, const Real y, const Real z, const Real state[N
   binary_bh::ComputeMetric(x, y, z, state, parameters.metric, gcov);
 }
 
+// Host-only settings. The transport history is independent of the restart
+// contract and uses the same root synchronization points as .user.hst.
+struct WindOutput {
+  bool enabled, double_order;
+  std::string basename;
+  int last_cycle = -1;
+};
+WindOutput transport;
+
 // Uniform upstream primitives in the asymptotically flat frame. AthenaK stores
 // W v^i and sqrt(gamma) B^i. For transverse fields b^2 = B^2/W^2 at infinity.
 void ConfigureWind(ParameterInput *pin, Mesh *pm) {
@@ -249,7 +259,8 @@ void ConfigureWind(ParameterInput *pin, Mesh *pm) {
   }
   const Real v = pin->GetReal("problem", "wind_speed");
   const Real cs = pin->GetReal("problem", "wind_sound_speed");
-  const Real beta = pin->GetReal("problem", "wind_beta");
+  const bool zero = pin->GetOrAddBoolean("problem", "wind_zero_field", false);
+  const Real beta = zero ? 1.0 : pin->GetReal("problem", "wind_beta");
   const Real gamma = pin->GetReal("mhd", "gamma");
   if (!(v > 0 && v < 1 && cs > 0 && gamma > 1 && gamma <= 2 &&
         cs*cs < gamma-1 && std::isfinite(beta) && beta > 0)) {
@@ -260,10 +271,36 @@ void ConfigureWind(ParameterInput *pin, Mesh *pm) {
   bbh.pgas0 = bbh.rho0*cs*cs/(gamma*(1.0-cs*cs/(gamma-1.0)));
   bbh.u10 = v*w;
   bbh.u20 = bbh.u30 = bbh.b10 = bbh.b20 = 0.0;
-  bbh.b30 = w*std::sqrt(2.0*bbh.pgas0/beta);
+  bbh.b30 = zero ? 0.0 : w*std::sqrt(2.0*bbh.pgas0/beta);
   bbh.wind_nmu = pin->GetOrAddInteger("problem", "wind_nmu", 128);
   if (bbh.wind_nmu < 8 || bbh.wind_nmu > 1024 || bbh.wind_nmu%2 != 0) {
     Fatal("wind_nmu must be even and between 8 and 1024");
+  }
+  transport = {pin->GetOrAddBoolean("problem", "wind_transport", false),
+               pin->GetOrAddBoolean("problem", "wind_double_order", false),
+               pin->GetString("job", "basename")};
+  if (transport.enabled) {
+    const auto &s = pm->mesh_size;
+    bool root_history = false;
+    for (const auto &block : pin->block) {
+      const auto &name = block.block_name;
+      if (name.compare(0,6,"output") != 0 || !pin->DoesParameterExist(name,"file_type") ||
+          pin->GetString(name,"file_type") != "hst" ||
+          (pin->DoesParameterExist(name,"subcycle_level") &&
+           pin->GetInteger(name,"subcycle_level") != 0)) continue;
+      root_history = pin->DoesParameterExist(name,"dcycle") ?
+          pin->GetInteger(name,"dcycle") > 0 : pin->GetReal(name,"dt") > 0;
+      if (root_history) break;
+    }
+    if (!root_history || !pin->GetBoolean("problem", "user_hist") ||
+        bbh.mass_ratio != 1 || bbh.separation != 25 ||
+        s.x1min >= -64 || s.x1max <= 160 || s.x2min >= -64 || s.x2max <= 64 ||
+        s.x3min >= -64 || s.x3max <= 64) {
+      Fatal("wind_transport needs root hst, user_hist, q=1, a=25 and full wake domain");
+    }
+  }
+  if (transport.double_order && (!transport.enabled || bbh.wind_nmu > 512)) {
+    Fatal("wind_double_order needs wind_transport and wind_nmu <= 512");
   }
   if (global_variable::my_rank == 0) {
     std::cout << "BHL +x inflow, +z field: rho=" << bbh.rho0 << " p=" << bbh.pgas0
@@ -2696,9 +2733,14 @@ void LoadTrackingTarget(const Real state[NTRAJ], const int hole,
 // surface in the prescribed metric, not a numerical apparent-horizon finder.
 // Use equal solid angles in the instantaneous rest frame. A single leaf owns
 // each point, with synchronized ghost zones supplying the interpolation stencil.
-void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_level) {
-  const Real radius = 2*h.mass, omega = bbh.omega, gamma = bbh.wind_gamma;
-  const int nmu = bbh.wind_nmu, nphi = 2*nmu, nq = nmu*nphi;
+// The compact history and the transport diagnostic share the geometry and
+// interpolation. Keep the original eight slots for high-frequency samples.
+template<bool extended=false, bool plane=false>
+void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_level,
+                 Real radius, int nmu) {
+  static_assert(NREDUCTION_VARIABLES >= 20);
+  const Real omega = bbh.omega, gamma = bbh.wind_gamma;
+  const int nphi = plane ? nmu : 2*nmu, nq = nmu*nphi;
   const Real pi = std::acos(-1.0);
   auto &sizes = pack->pmb->mb_size;
   std::vector<int> ids;
@@ -2715,6 +2757,22 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
         s.x2min <= h.position[1]+radius+halo && s.x2max >= h.position[1]-radius-halo &&
         s.x3min <= h.position[2]+radius+halo && s.x3max >= h.position[2]-radius-halo) {
       unsafe = 1;
+    }
+    if (plane) {
+      if (s.x1min <= radius && s.x1max > radius &&
+          s.x2min < 20 && s.x2max > -20 && s.x3min < 20 && s.x3max > -20) {
+        ids.push_back(m);
+      }
+      continue;
+    }
+    if (extended) {
+      // Discard interior blocks. All radii are in the instantaneous rest frame.
+      const auto *p = h.position;
+      const Real inner2 = SQR(radius)*(1-SQR(h.velocity[0])-SQR(h.velocity[1]));
+      if (DistanceSquaredToBlock(p[0],p[1],p[2],s) > SQR(radius) ||
+          std::max(SQR(s.x1min-p[0]),SQR(s.x1max-p[0])) +
+          std::max(SQR(s.x2min-p[1]),SQR(s.x2max-p[1])) +
+          std::max(SQR(s.x3min-p[2]),SQR(s.x3max-p[2])) < inner2) continue;
     }
     if (s.x1min <= h.position[0]+radius && s.x1max >= h.position[0]-radius &&
         s.x2min <= h.position[1]+radius && s.x2max >= h.position[1]-radius &&
@@ -2737,27 +2795,28 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
   auto size = sizes.d_view;
   auto &w = pack->pmhd->w0;
   auto &bcc = pack->pmhd->bcc0;
+  auto &excised = pack->pcoord->excision_floor;
+  auto &buffer = pack->pcoord->excision_flux;
   auto &adm = pack->padm->adm;
   array_sum::GlobalSum integral;
   Kokkos::parallel_reduce("bhl_surface", Kokkos::RangePolicy<>(DevExeSpace(),0,nq),
   KOKKOS_LAMBDA(const int q, array_sum::GlobalSum &sums) {
     const Real mu = 2.0*(q/nphi+0.5)/nmu-1.0;
-    const Real phi = 2*pi*(q%nphi+0.5)/nphi;
-    const Real st = sqrt(1-mu*mu);
-    const Real n[3] = {st*cos(phi), st*sin(phi), mu};
-    const Real *v = h.velocity;
-    const Real boost = 1.0/sqrt(1.0-SQR(v[0])-SQR(v[1]));
-    const Real nv = n[0]*v[0]+n[1]*v[1];
-    const Real acc[3] = {-SQR(omega)*h.position[0], -SQR(omega)*h.position[1], 0};
-    const Real na = n[0]*acc[0]+n[1]*acc[1];
     Real x[3], dx[3], ds[3], nt = 0;
-    for (int a=0; a<3; ++a) {
-      dx[a] = radius*(n[a]-boost/(boost+1)*nv*v[a]);
-      x[a] = h.position[a]+dx[a];
-      ds[a] = 4*pi*radius*radius/(nq*boost)*(n[a]+SQR(boost)/(boost+1)*nv*v[a]);
-      // The contraction axis rotates even at constant orbital speed.
-      nt -= ds[a]*(v[a]-radius*boost/(boost+1)*(na*v[a]+nv*acc[a]));
+    if (plane) {
+      dx[0] = radius;
+      dx[1] = 40.0*(q%nphi+0.5)/nphi-20;
+      dx[2] = 20*mu;
+      ds[0] = 1600.0/nq;
+      ds[1] = ds[2] = 0;
+    } else {
+      const Real phi = 2*pi*(q%nphi+0.5)/nphi;
+      const Real st = sqrt(1-mu*mu);
+      const Real n[3] = {st*cos(phi), st*sin(phi), mu};
+      nt = bhl::Sphere(h.position,h.velocity,omega,radius,n,Real(4*pi*radius*radius),
+                       nq,dx,ds);
     }
+    for (int a=0; a<3; ++a) x[a] = h.position[a]+dx[a];
     int m = -1;
     for (int c=0; c<count; ++c) {
       const auto s = size(blocks(c));
@@ -2774,10 +2833,15 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
     const Real fz = (x[2]-s.x3min)/s.dx3-0.5;
     const int ii = floor(fx), jj = floor(fy), kk = floor(fz);
     Real rho=0, p=0, alpha=0, shift[3]={}, g[3][3]={}, u[3]={}, b[3]={};
+    Real masked = 0, near = 0;
     for (int t=0; t<8; ++t) {
       const int i = ng+ii+(t&1), j = ng+jj+((t>>1)&1), k = ng+kk+(t>>2);
       const Real wt = ((t&1) ? fx-ii : 1-(fx-ii))*((t&2) ? fy-jj : 1-(fy-jj))
                     *((t&4) ? fz-kk : 1-(fz-kk));
+      if (extended && !plane) {
+        if (excised(m,k,j,i)) masked += wt;
+        if (buffer(m,k,j,i)) near += wt;
+      }
       rho += wt*w(m,IDN,k,j,i);
       p += wt*w(m,IPR,k,j,i);
       alpha += wt*adm.alpha(m,k,j,i);
@@ -2802,12 +2866,12 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
       flux += b[a]*ds[a];
     }
     const Real lor = sqrt(w2), bsq = (b2+bu*bu)/w2;
-    Real ut = -alpha*lor, bt = -alpha*bu, un = nt*lor/alpha;
+    Real ut = -alpha*lor, bt = -alpha*bu;
+    const Real un = bhl::Contract(nt,ds,lor,alpha,shift,u);
     for (int a=0; a<3; ++a) {
       bd[a] = (bd[a]+bu*ud[a])/lor;
       ut += shift[a]*ud[a];
       bt += shift[a]*bd[a];
-      un += ds[a]*(u[a]-shift[a]*lor/alpha);
     }
     // N_mu = (-v_surface . dS, dS). Contract full and EM stress tensors with N.
     const Real bn = (flux/sg+bu*un)/lor, volume = alpha*sg;
@@ -2816,7 +2880,9 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
     const Real uphi = dx[0]*ud[1]-dx[1]*ud[0];
     const Real bphi = dx[0]*bd[1]-dx[1]*bd[0];
     const Real nphi_z = dx[0]*ds[1]-dx[1]*ds[0];
-    sums.the_array[0] -= volume*rho*un;
+    // Positive mass transport is inward on spheres and downstream on planes.
+    const Real mdot = (plane ? volume : -volume)*rho*un;
+    sums.the_array[0] += mdot;
     sums.the_array[1] += 0.5*fabs(flux);
     sums.the_array[2] += flux;
     if (mu > 0) sums.the_array[3] += flux;
@@ -2824,21 +2890,55 @@ void WindSurface(MeshBlockPack *pack, TrackingTarget h, Real *out, int sync_leve
     sums.the_array[5] += volume*(enthalpy*un*ut+p*nt+emt);
     sums.the_array[6] -= volume*((enthalpy+bsq)*un*uphi-bn*bphi+(p+0.5*bsq)*nphi_z);
     sums.the_array[7] += 1;
+    if (extended) {
+      auto &f = sums.the_array;
+      const Real area = sqrt(SQR(ds[0])+SQR(ds[1])+SQR(ds[2]));
+      const Real pb = 0.5*bsq, sy = dx[1] > 0 ? 1 : -1, sz = dx[2] > 0 ? 1 : -1;
+      f[8] += fmax(mdot,0.0);
+      f[9] += fmax(-mdot,0.0);
+      f[10] += pb*area;
+      f[11] += (log(p)-gamma*log(rho))*area;
+      f[12] += rho*area;
+      f[13] += area;
+      // Integral of sqrt(-g) N_mu T_EM^mu_j projected on the coordinate
+      // unit normal, and on +y. These are fluxes, not a force on the binary.
+      for (int a=0; a<3; ++a) {
+        const Real stress = volume*(bsq*un*ud[a]-bn*bd[a]+pb*ds[a]);
+        f[14] += stress*ds[a]/area;
+        if (a == 1) f[15] += stress;
+      }
+      if (plane) {
+        f[16] += sy*pb*area;
+        f[17] += sz*pb*area;
+        f[18] += sy*rho*area;
+        f[19] += sz*rho*area;
+      } else {
+        // Distinguish the floor mask from the wider low-order flux buffer.
+        // A covered stencil invalidates a physical flux interpretation even
+        // when increasing the solid-angle resolution has converged.
+        f[16] += masked*area;
+        f[17] += (masked > 0 ? area : 0);
+        f[18] += near*area;
+        f[19] += (near > 0 ? area : 0);
+      }
+    }
   }, integral);
   Real *data = integral.the_array;
+  constexpr int nout = extended ? 20 : 8;
 #if MPI_PARALLEL_ENABLED
-  MPI_Allreduce(MPI_IN_PLACE, data, 8, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, data, nout, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
 #endif
   if (data[7] != nq) Fatal("incomplete BHL integration surface");
-  for (int i=0; i<7; ++i) {
+  for (int i=0; i<nout; ++i) {
     if (!std::isfinite(data[i])) Fatal("nonfinite BHL surface integral");
     out[i] = data[i];
   }
+  if (extended) return;
   // Individual flux in units of the component mass, with the Gaussian 4pi factor.
   out[7] = data[0] == 0 ? 0 : sqrt(4*pi)*data[1]/(h.mass*sqrt(std::abs(data[0])));
 }
 
-void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level) {
+void WindComponentData(HistoryData *pdata, Mesh *pm, int sync_level) {
   Real state[NTRAJ];
   FindTrajectory(pm->time, state);
   const char *names[] = {"mdot", "flux", "net", "north", "pem", "edot", "ldot", "phi"};
@@ -2847,7 +2947,7 @@ void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level) {
   for (int h=0; h<2; ++h) {
     TrackingTarget target;
     LoadTrackingTarget(state, h, target);
-    WindSurface(pm->pmb_pack, target, out+8*h, sync_level);
+    WindSurface(pm->pmb_pack, target, out+8*h, sync_level, 2*target.mass, bbh.wind_nmu);
     for (int j=0; j<8; ++j) pdata->label[8*h+j] = names[j]+std::to_string(h+1);
   }
   pdata->label[16] = "phase";
@@ -2858,8 +2958,204 @@ void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level) {
   if (global_variable::my_rank != 0) std::fill_n(out, 18, Real(0));
 }
 
+constexpr int kHoleSurfaces = 7;
+KOKKOS_INLINE_FUNCTION
+Real WindRadius(int l) {
+  const Real radii[kHoleSurfaces] = {1,1.25,1.5,2,4,8,10};
+  return radii[l];
+}
+
+// Enclosed rest masses on the same t slice as the fluxes. u0(IDN) includes
+// sqrt(gamma). Active leaf cells only, with a piecewise-constant reconstruction
+// of D in cut cells. The second reduction gives eight wake moments.
+template<bool wake>
+void WindInventories(MeshBlockPack *pack, TrackingTarget first, TrackingTarget second,
+                     Real *out) {
+  const auto idx = pack->pmesh->mb_indcs;
+  const int cells = idx.nx1*idx.nx2*idx.nx3;
+  const auto size = pack->pmb->mb_size.d_view;
+  auto &cons = pack->pmhd->u0;
+  auto &w = pack->pmhd->w0;
+  auto &bcc = pack->pmhd->bcc0;
+  auto &adm = pack->padm->adm;
+  array_sum::GlobalSum inventory;
+  Kokkos::parallel_reduce("bhl_inventory", Kokkos::RangePolicy<>(DevExeSpace(),0,
+      cells*pack->nmb_thispack),
+  KOKKOS_LAMBDA(const int n, array_sum::GlobalSum &sum) {
+    auto &a = sum.the_array;
+    const int m = n/cells, i = idx.is+n%idx.nx1, j = idx.js+n/idx.nx1%idx.nx2;
+    const int k = idx.ks+n/(idx.nx1*idx.nx2)%idx.nx3;
+    const auto s = size(m);
+    const Real dx = s.dx1, dy = s.dx2, dz = s.dx3;
+    const Real x = s.x1min+(i-idx.is+0.5)*dx;
+    const Real y = s.x2min+(j-idx.js+0.5)*dy;
+    const Real z = s.x3min+(k-idx.ks+0.5)*dz;
+    if (!wake && fabs(x) < 64+0.5*dx && fabs(y) < 64+0.5*dy && fabs(z) < 64+0.5*dz) {
+      const Real dm = cons(m,IDN,k,j,i)*dx*dy*dz;
+      a[14] += dm*bhl::Fraction(x,y,z,dx,dy,dz,Real(0),Real(0),Real(32));
+      a[15] += dm*bhl::Fraction(x,y,z,dx,dy,dz,Real(0),Real(0),Real(64));
+      for (int h=0; h<2; ++h) {
+        const auto hole = h == 0 ? first : second;
+        const Real u = x-hole.position[0], v = y-hole.position[1];
+        if (fabs(u) >= 10+0.5*dx || fabs(v) >= 10+0.5*dy || fabs(z) >= 10+0.5*dz) continue;
+        for (int l=0; l<kHoleSurfaces; ++l) {
+          a[kHoleSurfaces*h+l] += dm*bhl::Fraction(u,v,z,dx,dy,dz,hole.velocity[0],
+                                                   hole.velocity[1],WindRadius(l));
+        }
+      }
+    }
+    if (!wake || x+0.5*dx <= 80 || x-0.5*dx >= 160 ||
+        fabs(y) >= 20+0.5*dy || fabs(z) >= 20+0.5*dz) return;
+    const Real lx = bhl::Overlap(x,dx,Real(80),Real(160));
+    const Real ly = bhl::Overlap(y,dy,Real(-20),Real(20));
+    const Real lz = bhl::Overlap(z,dz,Real(-20),Real(20));
+    const Real dv = lx*ly*lz;
+    const Real sy = lx*lz*(2*bhl::Overlap(y,dy,Real(0),Real(20))-ly);
+    const Real sz = lx*ly*(2*bhl::Overlap(z,dz,Real(0),Real(20))-lz);
+    const Real yc = 0.5*(fmax(y-0.5*dy,-20.0)+fmin(y+0.5*dy,20.0));
+    Real g[3][3], w2=1, b2=0, bu=0;
+    for (int l=0; l<3; ++l) {
+      for (int c=0; c<3; ++c) {
+        g[l][c] = adm.g_dd(m,l,c,k,j,i);
+        w2 += g[l][c]*w(m,IVX+l,k,j,i)*w(m,IVX+c,k,j,i);
+        b2 += g[l][c]*bcc(m,IBX+l,k,j,i)*bcc(m,IBX+c,k,j,i);
+        bu += g[l][c]*bcc(m,IBX+l,k,j,i)*w(m,IVX+c,k,j,i);
+      }
+    }
+    const Real det = adm::SpatialDet(g[0][0],g[0][1],g[0][2],g[1][1],g[1][2],g[2][2]);
+    const Real pb = 0.5*(b2+bu*bu)/(w2*det), rho = w(m,IDN,k,j,i);
+    a[0] += dv;
+    a[1] += pb*dv;
+    a[2] += rho*dv;
+    a[3] += pb*sy;
+    a[4] += pb*sz;
+    a[5] += rho*sy;
+    a[6] += rho*sz;
+    a[7] += pb*yc*dv;
+  }, inventory);
+  constexpr int slots = wake ? 8 : 16;
+  std::copy_n(inventory.the_array,slots,out);
+#if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, out, slots, MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  for (int i=0; i<slots; ++i) {
+    if (!std::isfinite(out[i])) Fatal("nonfinite BHL volume integral");
+  }
+  if (wake && std::abs(out[0]/128000-1) > 1.e-5) Fatal("incomplete BHL wake volume");
+}
+
+void AppendWindTable(const std::string &suffix, const std::string &header,
+                     const std::ostringstream &rows) {
+  const std::string path = transport.basename+suffix;
+  std::ofstream stream(path, std::ios::out|std::ios::app|std::ios::ate);
+  if (stream.tellp() == 0) stream << header << '\n';
+  stream << rows.str();
+  stream.close();
+  if (!stream) Fatal("failed writing BHL history "+path);
+}
+
+// Preserve both legacy series, including the 1 M samples at the geometric
+// excision radius. Use a separate stream for three exterior reference surfaces.
+// Root endpoints use sync_level=-1 and are written here exactly once.
+void WindLocalHistory(HistoryData *pdata, Mesh *pm, int sync_level) {
+  WindComponentData(pdata,pm,sync_level);
+  if (!transport.enabled) return;
+  Real state[NTRAJ];
+  FindTrajectory(pm->time,state);
+  std::ostringstream rows;
+  rows << std::setprecision(17);
+  for (int h=0; h<2; ++h) {
+    TrackingTarget target;
+    LoadTrackingTarget(state,h,target);
+    for (int l=1; l<=3; ++l) {
+      Real f[20];
+      WindSurface<true>(pm->pmb_pack,target,f,sync_level,WindRadius(l),bbh.wind_nmu);
+      if (global_variable::my_rank != 0) continue;
+      rows << pm->time << '\t' << bbh.omega*(pm->time+bbh.time_offset) << '\t'
+           << h+1 << '\t' << WindRadius(l);
+      for (int j=0; j<7; ++j) rows << '\t' << f[j];
+      rows << '\t' << f[8] << '\t' << f[9] << '\t' << f[10]/f[13] << '\t' << f[11]/f[13]
+           << '\t' << f[14] << '\t' << f[15] << '\t' << f[16]/f[13] << '\t' << f[17]/f[13]
+           << '\t' << f[18]/f[13] << '\t' << f[19]/f[13] << '\n';
+    }
+  }
+  if (global_variable::my_rank == 0) {
+    AppendWindTable(".inner.tsv","time\tphase\thole\tr\tmdot\tflux\tnet\tnorth\tpem"
+        "\tedot\tldot\tpositive\tnegative\tpb\tlnK\tem_n\tem_y"
+        "\tmask_weight\tmask_area\tbuffer_weight\tbuffer_area",rows);
+  }
+}
+
+// One row per surface and quadrature order. Sidecar tables keep .user.hst
+// and .bh.hst compatible with the pilot and do not need a larger HistoryData.
+void WindTransport(Mesh *pm, Real max_b) {
+  if (transport.last_cycle == pm->ncycle) return;
+  Kokkos::Timer timer;
+  Real state[NTRAJ], mass[16], box[8];
+  FindTrajectory(pm->time, state);
+  TrackingTarget holes[2];
+  LoadTrackingTarget(state,0,holes[0]);
+  LoadTrackingTarget(state,1,holes[1]);
+  if (holes[0].mass != 0.5 || holes[1].mass != 0.5) {
+    Fatal("wind_transport requires component masses 0.5 M");
+  }
+  WindInventories<false>(pm->pmb_pack,holes[0],holes[1],mass);
+  WindInventories<true>(pm->pmb_pack,holes[0],holes[1],box);
+  std::ostringstream prefix, rows, wake;
+  prefix << std::setprecision(17) << pm->ncycle << '\t' << pm->time << '\t'
+         << bbh.omega*(pm->time+bbh.time_offset) << '\t';
+  rows << std::setprecision(17);
+  for (int order=1; order<=(transport.double_order ? 2 : 1); ++order) {
+    const int n = order*bbh.wind_nmu;
+    const Real radii[] = {32,64,80,120,160};
+    for (int index=0; index<19; ++index) {
+      const int h = index < 14 ? 1+index/kHoleSurfaces : 0;
+      const bool plane = index >= 16;
+      const Real r = h ? WindRadius(index%kHoleSurfaces) : radii[index-14];
+      Real f[20];
+      if (plane) {
+        WindSurface<true,true>(pm->pmb_pack,TrackingTarget{},f,-1,r,n);
+      } else {
+        const auto target = h == 0 ? TrackingTarget{} : holes[h-1];
+        WindSurface<true>(pm->pmb_pack,target,f,-1,r,n);
+      }
+      if (global_variable::my_rank != 0) continue;
+      Real shell = 0;
+      if (index == 14) shell = mass[14]-mass[6]-mass[13];
+      if (index == 15 || (h && index%kHoleSurfaces != 0)) {
+        shell = mass[index]-mass[index-1];
+      }
+      rows << prefix.str() << n << '\t' << (plane ? "plane" : "sphere") << '\t'
+           << h << '\t' << r;
+      for (int j=0; j<16; ++j) {
+        rows << '\t' << ((j >= 10 && j <= 12) ? f[j]/f[13] : f[j]);
+      }
+      for (int j=16; j<20; ++j) rows << '\t' << (plane ? f[j]/f[13] : 0);
+      for (int j=16; j<20; ++j) rows << '\t' << (plane ? 0 : f[j]/f[13]);
+      rows << '\t' << shell << '\n';
+    }
+  }
+  if (global_variable::my_rank == 0) {
+    wake << std::setprecision(17) << prefix.str() << max_b << '\t' << box[0];
+    for (int i=1; i<8; ++i) wake << '\t' << box[i]/box[0];
+    wake << '\n';
+    const std::string key = "cycle\ttime\tphase\t";
+    AppendWindTable(".bhl.tsv",key+"nmu\tkind\thole\tr\tmdot\tflux\tnet\tnorth\tpem"
+        "\tedot\tldot\tnq\tpositive\tnegative\tpb\tlnK\trho\tarea\tem_n\tem_y"
+        "\tpb_y\tpb_z\trho_y\trho_z\tmask_weight\tmask_area\tbuffer_weight\tbuffer_area"
+        "\tshell_mass",rows);
+    AppendWindTable(".wake.tsv",key+"ct_max\tvolume\tpb\trho\tpb_y\tpb_z"
+        "\trho_y\trho_z\ty_pb",wake);
+    if (transport.double_order) {
+      std::cout << "BHL quadrature check cycle " << pm->ncycle << " including both orders"
+                << " and inventories: " << timer.seconds() << " s" << std::endl;
+    }
+  }
+  transport.last_cycle = pm->ncycle;
+}
+
 void WindHistory(HistoryData *pdata, Mesh *pm) {
-  WindLocalHistory(pdata, pm, -1);
+  WindComponentData(pdata, pm, -1);
   pdata->nhist = 20;
   pdata->label[18] = "divB_max";
   pdata->label[19] = "inlet_err";
@@ -2872,33 +3168,49 @@ void WindHistory(HistoryData *pdata, Mesh *pm) {
   const auto idx = pm->mb_indcs;
   const int cells = idx.nx1*idx.nx2*idx.nx3;
   const BBHParameters p = bbh;
-  Real divb, inlet;
+  Real divb, inlet, max_b;
   Kokkos::parallel_reduce("bhl_checks", Kokkos::RangePolicy<>(DevExeSpace(),0,
       cells*pack->nmb_thispack),
-  KOKKOS_LAMBDA(int n, Real &divmax, Real &err) {
+  KOKKOS_LAMBDA(int n, Real &divmax, Real &err, Real &bmax) {
     int m = n/cells, i = idx.is+n%idx.nx1, j = idx.js+n/idx.nx1%idx.nx2;
     int k = idx.ks+n/(idx.nx1*idx.nx2)%idx.nx3;
     const Real div = (b.x1f(m,k,j,i+1)-b.x1f(m,k,j,i))/size(m).dx1
                    + (b.x2f(m,k,j+1,i)-b.x2f(m,k,j,i))/size(m).dx2
                    + (b.x3f(m,k+1,j,i)-b.x3f(m,k,j,i))/size(m).dx3;
     divmax = fmax(divmax,fabs(div));
+    const Real faces[6] = {b.x1f(m,k,j,i), b.x1f(m,k,j,i+1), b.x2f(m,k,j,i),
+                           b.x2f(m,k,j+1,i), b.x3f(m,k,j,i), b.x3f(m,k+1,j,i)};
+    for (int f=0; f<6; ++f) {
+      bmax = fmax(bmax,isfinite(faces[f]) ? fabs(faces[f]) : HUGE_VAL);
+    }
     err = fmax(err,0.0);
     if (i == idx.is && bc(m,BoundaryFace::inner_x1) == BoundaryFlag::user) {
       for (int l=0; l<idx.is; ++l) {
         err = fmax(err,fabs(w(m,IDN,k,j,l)/p.rho0-1));
         err = fmax(err,fabs(w(m,IPR,k,j,l)/p.pgas0-1));
         err = fmax(err,fabs(w(m,IVX,k,j,l)/p.u10-1));
-        err = fmax(err,fabs(b.x3f(m,k,j,l)/p.b30-1));
+        if (p.b30 == 0) {
+          err = fmax(err,fabs(b.x1f(m,k,j,l)));
+          err = fmax(err,fabs(b.x2f(m,k,j,l)));
+          err = fmax(err,fabs(b.x3f(m,k,j,l)));
+        } else {
+          err = fmax(err,fabs(b.x3f(m,k,j,l)/p.b30-1));
+        }
       }
     }
-  }, Kokkos::Max<Real>(divb), Kokkos::Max<Real>(inlet));
+  }, Kokkos::Max<Real>(divb), Kokkos::Max<Real>(inlet), Kokkos::Max<Real>(max_b));
   out[18] = divb;
   out[19] = inlet;
 #if MPI_PARALLEL_ENABLED
+  MPI_Allreduce(MPI_IN_PLACE, &max_b, 1, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, out+18, 2, MPI_ATHENA_REAL, MPI_MAX, MPI_COMM_WORLD);
   // HistoryOutput performs a further MPI_SUM over all entries.
   if (global_variable::my_rank != 0) std::fill_n(out+18, 2, Real(0));
 #endif
+  if (!std::isfinite(max_b) || (p.b30 == 0 && max_b != 0)) {
+    Fatal("nonfinite CT field or nonzero CT field in unmagnetized wind");
+  }
+  if (transport.enabled) WindTransport(pm,max_b);
 }
 
 int BuildTrackingTargets(const Real state[NTRAJ], TrackingTarget targets[2]) {
