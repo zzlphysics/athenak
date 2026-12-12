@@ -8,8 +8,56 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "vis/python"))
+from check_bbh_horizon import continuations  # noqa: E402
+from check_bbh_horizon_ct import cell_field, face_jumps  # noqa: E402
+from check_bbh_horizon_dump import integrate  # noqa: E402
 import check_bbh_transport as transport  # noqa: E402
 from check_bbh_wind_volumes import orbit, surface  # noqa: E402
+
+
+def test_ct_staggering_and_normal_jump():
+    from types import SimpleNamespace
+    grid = np.arange(2).reshape(2, 1, 1)
+    layout = SimpleNamespace(block_shape=(2,)*3, stored_shape=(4,)*3, nghost=1,
+                             real_bytes=8, face_offsets=(0, 640, 1280))
+    data = np.ones((2, 240))
+    origin, state = np.zeros(3), (np.zeros(3), np.zeros(3))
+    stats = face_jumps(data, layout, grid, origin, 1., state)
+    assert stats["faces"] == 4 and stats["max_abs"] == 0
+    data[0, (1*4+1)*5+3] = 3
+    stats = face_jumps(data, layout, grid, origin, 1., state)
+    assert stats["above_1e_12"] == 1 and stats["max_abs"] == 2
+    b = cell_field(data, [0], np.array([[1, 0, 0]]), layout)
+    assert np.array_equal(b[0], [2, 1, 1])
+
+
+def test_stress_tensor_flux():
+    # Unit +x area moves right at 0.1. Inward cold gas, transverse Bz.
+    v, speed, field, rho = -.3, .1, .8, 2.
+    lor = 1/np.sqrt(1-v*v)
+    w = np.array([[rho, lor*v, 0., 0., 0., 0., 0., field]])
+    flat = (np.eye(3)[None], np.ones(1), np.zeros((1, 3)), np.ones(1))
+    result = integrate(w, flat, np.array([[-speed, 1., 0., 0.]]),
+                       np.array([[0., 2., 0.]]), 5/3)
+    # Special-relativistic flux from E = -v x B and EM energy density.
+    em = field**2*(v-.5*speed*(1+v*v))
+    stress = field**2*(.5*(1+v*v)-speed*v)
+    mdot = rho*lor*(speed-v)
+    assert result["mdot"] == pytest.approx(mdot)
+    assert result["pem"] == pytest.approx(em)
+    assert result["edot"] == pytest.approx(lor*mdot-em)
+    assert result["fmom_x"] == pytest.approx(stress-lor*mdot*v)
+    assert result["ldot_z"] == pytest.approx(2*result["fmom_x"])
+    assert result["ldot_em_z"] == pytest.approx(2*stress)
+
+
+def test_exterior_continuations():
+    r = np.array([1., 1.25, 1.5, 1.75, 2.])
+    data = np.stack([2*r-7, r*r-3*r+5])
+    data[:, [0, 4]] = np.nan  # Independent of direct and reference surfaces.
+    linear, quadratic = continuations(data)
+    assert np.allclose(linear, [-5., 2.875])
+    assert np.allclose(quadratic, [-5., 3.])
 
 
 def fields(n):

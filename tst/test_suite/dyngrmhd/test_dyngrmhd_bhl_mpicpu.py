@@ -113,7 +113,8 @@ def test_bhl_mesh():
         text, total, updates = generate(a, 3)
         assert (total, updates) == (n, work)
         assert "@" not in text
-    text, count, _ = generate(25, 2, 8, zero_field=True, transport=True)
+    text, count, _ = generate(25, 2, 8, zero_field=True, horizon=True)
+    assert "wind_horizon = true" in text and "wind_transport = true" in text
     assert count == 13952 and "wind_zero_field = true" in text and "wind_beta" not in text
     assert text.count("<problem>") == 1 and "subcycle_level = 5" in text
     with pytest.raises(ValueError):
@@ -132,8 +133,9 @@ def test_bhl_geometry(tmp_path):
 def test_bhl_transport(tmp_path, zero):
     """AMR growth, H0, analytic uniform flux, restart continuity, no state change."""
     import numpy as np
+    from check_bbh_horizon import analyze as check_horizon
     from check_bbh_transport import analyze, history
-    opts = ("wind_nmu = 32\nwind_transport = true\nwind_double_order = true\n"
+    opts = ("wind_nmu = 32\nwind_transport = true\nwind_horizon = true\nwind_double_order = true\n"
             "wind_zero_field = "+str(zero).lower())
     text = smoke().replace("48.0", "192.0").replace("wind_nmu = 32", opts)
     base, split, plain = [tmp_path/k for k in ("base", "split", "plain")]
@@ -141,8 +143,23 @@ def test_bhl_transport(tmp_path, zero):
     assert "Resident field growth" in log
     rst = sorted((base/"rst").glob("*.rst"))
     run(split, restart=rst[1])
-    run(plain, "problem/wind_transport=false", "problem/wind_double_order=false", text=text)
-    assert not list(plain.glob("*.bhl.tsv"))
+    run(plain, "problem/wind_transport=false", "problem/wind_double_order=false",
+        "problem/wind_horizon=false", text=text)
+    for pattern in ("*.bhl.tsv", "*.horizon.tsv", "*.gravity.tsv"):
+        assert not list(plain.glob(pattern))
+    for pattern, size in (("*.horizon.tsv", 10), ("*.gravity.tsv", 4)):
+        samples = np.genfromtxt(next(base.glob(pattern)), names=True)
+        resumed = np.genfromtxt(next(split.glob(pattern)), names=True)
+        assert len(samples) == 4*size and np.array_equal(samples[2*size:], resumed)
+        if size == 10:
+            initial = samples[:10]
+            press = .05**2/((5/3)*(1-.05**2/(2/3)))
+            field = 0 if zero else np.sqrt(2*press/(100*.99))
+            assert np.allclose(initial["flux"], np.pi*initial["r"]**2*np.sqrt(.99)*field)
+            assert np.allclose(initial["north"], initial["flux"])
+            assert np.allclose(initial["net"], 0, atol=1.e-11)
+            assert np.allclose(samples["ldot_z"], -samples["jdot_out_z"])
+            assert np.allclose(samples["edot"], samples["edot_gas"]+samples["edot_em"])
     for other in [plain, split]:
         ref = sorted((other/"rst").glob("*.rst"))[-1]
         result = compare_restart_payloads(rst[-1], ref)
@@ -192,6 +209,21 @@ def test_bhl_transport(tmp_path, zero):
     run(high, text=overlay, restart=rst[1])
     _, _, sub, inner = history([high], zero, samples_per_root=2)
     assert sub.shape == (4, 20) and inner.shape == (4, 6)
+    assert check_horizon([base], zero)["samples_per_hole"] == 4
+    output = tmp_path/"surface_checks"
+    summary = check_horizon([high], zero, output, samples_per_root=2)
+    assert summary["samples_per_hole"] == 4 and summary["invalid_surfaces"] == 0
+    for name in ("horizon", "drag"):
+        data = np.genfromtxt(output/f"{name}.csv", delimiter=",", names=True)
+        assert len(data) == 8
+    surface_path = next(high.glob("*.horizon.tsv"))
+    lines = surface_path.read_text().splitlines()
+    row = lines[1].split()
+    row[4] = "0"
+    lines[1] = " ".join(row)
+    surface_path.write_text("\n".join(lines))
+    with pytest.raises(ValueError, match="missing support"):
+        check_horizon([high], zero, samples_per_root=2)
     assert compare_restart_payloads(rst[-1], sorted((high/"rst").glob("*.rst"))[-1])["match"]
     with pytest.raises(ValueError, match="duplicate root"):
         analyze([base, split], zero)

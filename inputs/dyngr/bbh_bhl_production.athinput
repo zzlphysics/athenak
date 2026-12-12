@@ -1,0 +1,74 @@
+# Continuation of the a=25 M B2 pilot with output1 through output9 defined.
+# Use with -r and -i. All cadence estimates assume a full root step of 4.8 M.
+# Keep prior file counters. Use a new, empty output directory for each segment.
+<problem>
+wind_transport = true
+wind_horizon = true
+wind_double_order = false
+
+<output3>
+dcycle = 1
+
+<output4>
+dcycle = 2
+
+<output5>
+dcycle = 10
+
+<output6>
+dcycle = 1
+
+<output7>
+dcycle = 2
+
+<output8>
+dcycle = 10
+
+<output9>
+dcycle = 80
+
+<output10>
+file_type = hst
+data_format = %.17e
+dcycle = 1
+subcycle_level = 5      # 0.15 M, .bh.hst, .inner.tsv and .horizon.tsv
+
+<output11>
+file_type = bin
+variable = mhd_w_bcc
+id = bh1
+region_center = bh1
+region_half_width = 2
+dcycle = 1
+subcycle_level = 1      # 2.4 M, native AMR
+
+<output12>
+file_type = bin
+variable = mhd_w_bcc
+id = bh2
+region_center = bh2
+region_half_width = 2
+dcycle = 1
+subcycle_level = 1
+
+<output13>
+file_type = bin
+variable = mhd_w_bcc
+id = center
+region_center = bbh_com
+region_half_width1 = 16
+region_half_width2 = 16
+region_half_width3 = 8
+uniform_level = 6       # M/4, 128 x 128 x 64, eight cell-centered averages
+dcycle = 1
+subcycle_level = 3      # 0.6 M
+
+<output14>
+file_type = bin
+variable = mhd_w_bcc
+id = center_amr
+region_center = bbh_com
+region_half_width1 = 24
+region_half_width2 = 24
+region_half_width3 = 12
+dcycle = 4              # 19.2 M, native AMR

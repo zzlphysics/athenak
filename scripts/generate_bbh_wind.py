@@ -30,9 +30,12 @@ def boxes(points):
         yield lo, hi
 
 
-def generate(separation, steps, finest=9, checkpoints=True, zero_field=False, transport=False):
+def generate(separation, steps, finest=9, checkpoints=True, zero_field=False,
+             transport=False, horizon=False):
     if separation not in (25, 100) or finest not in (8, 9) or steps < 1:
         raise ValueError("use a=25 or 100, L8 or L9 and positive steps")
+    if horizon:
+        transport = True
     if transport and separation != 25:
         raise ValueError("transport surfaces require a=25")
     stride = 1 if separation == 25 else 4
@@ -49,6 +52,8 @@ def generate(separation, steps, finest=9, checkpoints=True, zero_field=False, tr
     if transport:
         overlay = TEMPLATE.with_name("bbh_bhl_transport.athinput").read_text()
         options, history = overlay.split("<problem>")[1].split("<output10>")
+        if horizon:
+            options += "wind_horizon = true\n"
         text = text.replace("<output1>", options.strip() + "\n\n<output1>")
         text += "\n<output10>" + history
     for key, value in params.items():
@@ -101,8 +106,11 @@ if __name__ == "__main__":
     parser.add_argument("--zero-field", action="store_true", help="initialize H0 with B=0")
     parser.add_argument("--transport", action="store_true",
                         help="add synchronized transport and L5 component histories")
+    parser.add_argument("--horizon", action="store_true",
+                        help="include the exterior trace and local drag proxies, implies --transport")
     args = parser.parse_args()
     text, count, work = generate(args.separation, args.steps, args.finest,
-                                 not args.no_checkpoints, args.zero_field, args.transport)
+                                 not args.no_checkpoints, args.zero_field, args.transport,
+                                 args.horizon)
     args.output.write_text(text)
     print(f"{args.output}  blocks={count}  first-step block updates={work}")

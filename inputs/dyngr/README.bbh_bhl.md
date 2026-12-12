@@ -297,3 +297,143 @@ existing wind postprocessor tests from the repository root.
 python3 -m pytest -q tst/test_suite/dyngrmhd/test_dyngrmhd_bhl_mpicpu.py \
     tst/test_suite/dyngrmhd/test_bbh_wind_transport.py tst/test_suite/test_bbh_wind_analysis.py
 ```
+
+## Component horizon scale and BHL comparison
+
+For fresh a=25 runs, `scripts/generate_bbh_wind.py --horizon` enables
+`wind_transport`, `wind_horizon` and L5 history. For the B2 pilot
+checkpoint with outputs 1 through 9, the production overlay also sets the
+snapshot cadence. Start in an empty segment directory.
+
+```sh
+athena -r "$checkpoint" -i "$src/inputs/dyngr/bbh_bhl_production.athinput" \
+       -d "$segment" time/nlim=1600 time/tlim=7680
+python3 scripts/check_bbh_horizon.py "$segment" --output "$analysis"
+python3 scripts/check_bbh_horizon_dump.py "$segment"/bhl_a25.horizon.tsv \
+        "$segment"/bin/bhl_a25.bh[12].00000.bin
+```
+
+The overlay assumes the pilot's output IDs, the L8 or L9 mesh and a 4.8 M
+root step. The time and cycle limits in this example are absolute. Pass
+`--zero-field` to the history checker for H0. A control starts from H0
+initial data. Never turn a magnetic restart into H0 by editing its input.
+
+| Production output | Interval (M) | Samples in 800 full root steps |
+|---|---:|---:|
+| Local history, inner transport, horizon table | 0.15 | 25,600 times per component |
+| Uniform COM cube with half-widths (16,16,8), dx = 0.25 M | 0.6 | 6,400 |
+| Two native moving cubes, each with half-width 2 M | 2.4 | 1,600 per component |
+| Root, gravity, wake, shell budgets, xy and GR xy | 4.8 | 800 per stream |
+| xz and GR xz | 9.6 | 400 per stream |
+| Native COM cube with half-widths (24,24,12) | 19.2 | 200 |
+| Full primitive and GR volumes | 48 | 80 pairs |
+| Restart | 384 | 10 |
+
+Actual timestamps govern analysis, including clipped steps and final
+outputs. A substep cube contains the complete intersecting leaf blocks.
+Use the 0.6 M uniform cube for context, the native cubes for the two inner
+flows and the full volumes for outer budgets. Only a restart holds the
+staggered state needed to replay an event.
+
+### Measurement and conventions
+
+In the prescribed superposed metric the component Kerr–Schild surface
+r = 2 m_i = 1 M is an isolated-hole reference. This setup does not locate
+a binary event horizon or solve for a marginally trapped surface. At 1 M
+the original interpolation samples the excision atmosphere. Keep both
+legacy histories unchanged for direct replay comparisons.
+
+With `wind_horizon = true`, the new `.horizon.tsv` records ten rows per
+sample. Each component has five radii in total M units, 1, 1.25, 1.5,
+1.75 and 2. With no substep history it follows the root history. At 1 M
+each angular point uses the analytic metric and a one-sided fluid estimate.
+Discard cells flagged by `excision_floor` before sampling the primitives
+and renormalize the remaining trilinear weights. This bounded estimate
+is first order at the cut. The four exterior probes use the original
+trilinear interpolation. All use the moving, Lorentz-contracted surface,
+including its rotating axis, at the actual sample time.
+
+* `valid` requires complete exterior support at 1 M and zero excision
+  weight at each exterior radius. `missing` counts directions with no
+  usable stencil. Discard an invalid integral. `nq` counts all angular
+  samples, including any missing ones. Ownership is checked globally.
+* `mask_before` averages the geometric/excision weights before removal.
+  `buffer_used` averages the remaining weight in the solver's low-order
+  flux buffer. Both are equal-solid-angle means. An unmasked trace can
+  still be sensitive to low-order evolution.
+* `mdot` is inward. `mdotHL_total` and `mdotHL_i` divide it by
+  π (2 m / v_inf²)² ρ_inf v_inf for m = 1 and 0.5 respectively.
+  This uses the legacy single-hole Hoyle–Lyttleton normalization.
+* `flux`, `net` and `north` follow the original magnetic convention.
+  `varphi_bhl` = flux / sqrt(mdot), `varphi_m` = varphi_bhl / m_i
+  and `phi_gauss` = sqrt(4π) varphi_m. These are formed after MPI
+  reduction. Zero is a placeholder for invalid or nonpositive-mdot
+  rows in normalized fields. Exclude those rows from normalized fits.
+* `edot` = `edot_gas` + `edot_em` is inward including rest mass.
+  Outward EM power `pem` = −edot_em. The outward power excluding
+  rest mass is `p_no_rest` = mdot − edot.
+* `ldot_x,y,z` are inward angular momentum currents about each moving
+  center in the original coordinate axes. `ldot_gas_z` + `ldot_em_z`
+  = ldot_z. The single-hole BHL convention is `jdot_out_z` = −ldot_z.
+  These coordinate fluxes are not a direct measurement of spin evolution.
+* `fmom_x,y,z` are outward covariant momenta from the full stress tensor.
+  `fm_adv_x,y,z` retain advection and magnetic tension and omit the
+  isotropic gas and magnetic pressures, following the single-hole output.
+
+The synchronized `.gravity.tsv` contains the Newtonian near-wake proxy
+Σ m_i ρ Δx / |Δx|³ ΔV over nonexcised active leaves, with coordinate
+volume, Cartesian separation vector Δx, and boosted radial cuts
+1–10 M and 2–10 M. The two holes have disjoint outer spheres.
+`drag.csv` matches these to same-time momenta at the inner radius and
+provides fg − fm_adv and fg − fmom. The outer wake, relativistic
+gravitational stresses, background subtraction and gas back reaction are
+absent. Use this as a cutoff-sensitive diagnostic only.
+
+### Quality checks
+
+The history checker compares common radii against the inner transport
+series, checks normalization, energy and angular sums, cadence and masks.
+`horizon.csv` retains the old mass estimate, direct trace, two exterior
+continuations and the independent 2 M reference. For an integral F, the
+linear continuation uses 2 F(1.25) − F(1.5), the quadratic uses
+3 F(1.25) − 3 F(1.5) + F(1.75). Apply these to integrated quantities,
+including the unsigned magnetic integral, without clipping. The spread
+measures method sensitivity alongside real radial variation. It does
+not establish a confidence interval. Use the clean 2 M measurement
+for the preregistered exterior analysis and check its phase against
+the inner probes.
+
+The dump checker reads native moving cubes at their own times. It
+reconstructs the geometric cut at the central and two finite-difference
+times, builds the four-vectors and mixed stress tensor independently,
+and compares to the direct 1 M records. It requires same-level
+coverage there and the pilot geometry. The float32 tolerance is
+2e−5 + 2e−6 times the absolute reference value, with an absolute 1e−10
+for the mean cut weight. A lapse mask reaching further out, a missing
+stencil or a time mismatch warrants investigation. Agreement checks
+implementation and data retention. Physical convergence still needs a
+spatial resolution comparison.
+
+A failed strict cube comparison needs a separate stencil audit. The solver
+takes a stencil in the block owning the point, including its ghost cells.
+Native cubes store only active cells. Replacing ghost donors with active
+neighbors can affect cancellation in a signed integral. The dump checker
+fails on the first incompatible cube by default. Add `--report-only` to
+list every mismatch and its bound, including the failed status.
+
+```sh
+python3 scripts/check_bbh_horizon_ct.py "$restart" --history "$segment"/bhl_a25.horizon.tsv
+python3 scripts/check_bbh_horizon_ct.py "$restart" --history "$segment"/bhl_a25.inner.tsv \
+        --radii 1.25 1.5 2
+```
+
+Use a closed, single-file FP64 checkpoint from a matching time. The
+checker averages the stored staggered face fields to centers and compares
+two interpolation choices in double precision. `ghost_flux` uses the
+solver stencil. `active_flux` substitutes the corresponding active cells.
+It also checks both copies of each same-level normal face for face
+centers in 1 < r_KS ≤ 2 M. The reported RMS jump is divided by the RMS
+of both copies together. This is distinct from cellwise divergence.
+It does not measure the error of an integrated accretion rate or prove
+its cause. Use only radii fully covered by the finest level, including
+the stencil halo. Omit `--history` to audit older pilot checkpoints.
