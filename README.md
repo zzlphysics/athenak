@@ -2,6 +2,8 @@
 
 Block-based AMR framework with fluid, particle and numerical relativity solvers in Kokkos.
 
+For the binary black hole GRMHD work in this fork, see the [branch guide (中文)](BRANCHES.md) and [BHL wind runs and diagnostics](inputs/dyngr/README.bbh_bhl.md).
+
 ## Overview
 
 AthenaK is a complete rewrite of the AMR framework and fluid solvers in the [Athena++](https://github.com/PrincetonUniversity/athena) astrophysical MHD code using the [Kokkos](https://kokkos.org/) programming model.
