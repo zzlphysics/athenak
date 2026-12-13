@@ -2,7 +2,7 @@
 
 Block-based AMR framework with fluid, particle and numerical relativity solvers in Kokkos.
 
-For the binary black hole GRMHD work in this fork, see the [branch guide (中文)](BRANCHES.md) and [BHL wind runs and diagnostics](inputs/dyngr/README.bbh_bhl.md).
+For the binary black hole GRMHD work in this fork, see the [branch and tag guide (中文)](BRANCHES.md) and [BHL wind runs and diagnostics](inputs/dyngr/README.bbh_bhl.md).
 
 ## Overview
 
